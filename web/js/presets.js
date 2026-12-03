@@ -123,7 +123,260 @@ export const ROUTING_PRESETS = [
       },
     ],
   },
+  {
+    id: "tiktok",
+    title: "TikTok 专用分流（自动建组，排除香港节点）",
+    ensureGroup: {
+      id: "grp-tiktok-auto",
+      name: "tiktok",
+      description: "TikTok 专用策略组（排除香港节点）",
+      enabled: true,
+      policy: "min_moving_avg",
+      mode: "smart",
+      filter: {
+        subTags: [],
+        regions: ["US", "JP", "SG", "TW"],
+        includeKeywords: [],
+        excludeKeywords: ["HK", "香港", "剩余流量", "到期"],
+        includeRegex: "",
+        excludeRegex: "",
+        manualNodeTags: [],
+      },
+    },
+    rules: [
+      {
+        name: "TikTok 专用分流",
+        category: "custom",
+        enabled: true,
+        conditions: [
+          { negate: false, field: "domain", value: "geosite:tiktok" }
+        ],
+        outbound: "tiktok"
+      }
+    ]
+  },
+  {
+    id: "telegram",
+    title: "Telegram 完整分流（域名与 IP）",
+    rules: [
+      {
+        name: "Telegram 域名代理",
+        category: "custom",
+        enabled: true,
+        conditions: [
+          { negate: false, field: "domain", value: "geosite:telegram" }
+        ],
+        outbound: "proxy"
+      },
+      {
+        name: "Telegram IP 代理",
+        category: "custom",
+        enabled: true,
+        conditions: [
+          { negate: false, field: "dip", value: "geoip:telegram" }
+        ],
+        outbound: "proxy"
+      }
+    ]
+  },
+  {
+    id: "developer",
+    title: "GitHub 与开发者服务代理",
+    rules: [
+      {
+        name: "GitHub 与开发者服务代理",
+        category: "custom",
+        enabled: true,
+        conditions: [
+          { negate: false, field: "domain", value: "geosite:github, suffix:githubusercontent.com, suffix:docker.io, suffix:npmjs.org, suffix:pypi.org" }
+        ],
+        outbound: "proxy"
+      }
+    ]
+  },
+  {
+    id: "social",
+    title: "海外社交平台代理 (X / Discord / Reddit / Instagram)",
+    rules: [
+      {
+        name: "海外社交平台代理",
+        category: "custom",
+        enabled: true,
+        conditions: [
+          { negate: false, field: "domain", value: "geosite:twitter, geosite:discord, geosite:reddit, geosite:instagram" }
+        ],
+        outbound: "proxy"
+      }
+    ]
+  },
+  {
+    id: "apple-cn",
+    title: "Apple / iCloud 国内 CDN 直连",
+    rules: [
+      {
+        name: "Apple / iCloud 国内 CDN 直连",
+        category: "direct",
+        enabled: true,
+        conditions: [
+          { negate: false, field: "domain", value: "geosite:apple-cn, geosite:icloud@cn" }
+        ],
+        outbound: "direct"
+      }
+    ]
+  },
+  {
+    id: "games-cn",
+    title: "微软 / Xbox / 国内游戏直连",
+    rules: [
+      {
+        name: "微软 / Xbox / 国内游戏直连",
+        category: "direct",
+        enabled: true,
+        conditions: [
+          { negate: false, field: "domain", value: "geosite:microsoft@cn, geosite:category-games@cn" }
+        ],
+        outbound: "direct"
+      }
+    ]
+  },
+  {
+    id: "cloud-cn",
+    title: "国内网盘与阿里系直连（阻断阿里 QUIC）",
+    rules: [
+      {
+        name: "阻断阿里 QUIC",
+        category: "block",
+        enabled: true,
+        conditions: [
+          { negate: false, field: "l4proto", value: "udp" },
+          { negate: false, field: "dport", value: "443" },
+          { negate: false, field: "domain", value: "geosite:alibaba" }
+        ],
+        outbound: "block"
+      },
+      {
+        name: "国内网盘与阿里系直连",
+        category: "direct",
+        enabled: true,
+        conditions: [
+          { negate: false, field: "domain", value: "geosite:alibaba, suffix:115.com, suffix:115cdn.com, suffix:115cdn.net, suffix:quark.cn, suffix:pan.baidu.com" }
+        ],
+        outbound: "direct"
+      }
+    ]
+  },
+  {
+    id: "bt-pt",
+    title: "BT / PT 下载直连（节省代理流量）",
+    rules: [
+      {
+        name: "本机 BT / PT 下载进程直连",
+        category: "direct",
+        enabled: true,
+        conditions: [
+          { negate: false, field: "pname", value: "transmission-daemon, qbittorrent, qbittorrent-nox, aria2c" }
+        ],
+        outbound: "direct"
+      },
+      {
+        name: "BT / PT 下载端口直连",
+        category: "direct",
+        enabled: true,
+        conditions: [
+          { negate: false, field: "dport", value: "6881-6889" }
+        ],
+        outbound: "direct"
+      }
+    ]
+  },
 ];
+
+// https://core.telegram.org/resources/cidr.txt — fallback for the standard v2fly database.
+const telegramNetworks = [
+  "91.108.56.0/22", "91.108.4.0/22", "91.108.8.0/22", "91.108.16.0/22",
+  "91.108.12.0/22", "149.154.160.0/20", "91.105.192.0/23", "91.108.20.0/22",
+  "185.76.151.0/24", "'2001:b28:f23d::/48'", "'2001:b28:f23f::/48'",
+  "'2001:67c:4e8::/48'", "'2001:b28:f23c::/48'", "'2a0a:f280::/32'",
+].join(", ");
+
+export function insertRoutingPreset(preset, routing, groups, geo) {
+  const group = preset.ensureGroup;
+  const createGroup = group && !groups.some(g => g.name === group.name);
+  const enabled = groups.filter(g => g.enabled === true && g.name?.trim()).map(g => g.name);
+  if (createGroup) enabled.push(group.name);
+  const valid = new Set(["direct", "must_direct", "block", ...enabled]);
+  const rules = JSON.parse(JSON.stringify(preset.rules));
+  const notes = new Set();
+  const replacements = new Map();
+  for (const rule of rules) {
+    if (!valid.has(rule.outbound)) {
+      if (!enabled.length) return { error: "请先启用一个代理策略组" };
+      notes.add(`${rule.outbound} 不可用，已改用 ${enabled[0]}`);
+      replacements.set(rule.outbound, enabled[0]);
+      rule.outbound = enabled[0];
+    }
+    for (const condition of rule.conditions) {
+      if (!geo?.hasTelegramIP && condition.value === "geoip:telegram") {
+        condition.value = telegramNetworks;
+        notes.add("已使用 Telegram 官方 IP 网段");
+      }
+      if (!geo?.hasAppleCN && condition.value.includes("geosite:apple-cn")) {
+        condition.value = condition.value.replace("geosite:apple-cn", "geosite:apple@cn");
+      }
+    }
+  }
+
+  const dsl = routing.mode === "dsl";
+  const lines = [];
+  if (dsl) {
+    const source = routing.rawDsl?.trim() ? routing.rawDsl : renderRoutingDSLFromRules(routing.rules, routing.fallback);
+    lines.push(...source.split("\n"));
+  }
+  const normalize = line => line.trim().replace(/\s*([,()]|&&|->)\s*/g, "$1");
+  const key = rule => normalize(renderRuleExprText(rule) + " -> " + rule.outbound);
+  const existing = new Set(dsl
+    ? lines.map(line => normalize(line.split("#")[0]))
+    : routing.rules.filter(r => r.enabled !== false).map(key));
+  const additions = rules.filter(rule => !existing.has(key(rule)));
+  const fallbackIndex = lines.findIndex(line => /^\s*fallback\s*:/.test(line));
+  const fallback = dsl ? lines[fallbackIndex]?.match(/:\s*([\w-]+)/)?.[1] : routing.fallback;
+  const replacement = replacements.get(fallback);
+  if (!additions.length && !createGroup && !replacement) return { message: "规则已存在，已跳过" };
+
+  if (createGroup) {
+    const copy = JSON.parse(JSON.stringify(group));
+    if (groups.some(g => g.id === copy.id)) copy.id += "-" + Date.now();
+    groups.push(copy);
+  }
+  if (replacement) {
+    routing.fallback = replacement;
+    if (dsl) lines[fallbackIndex] = lines[fallbackIndex].replace(/(:\s*)[\w-]+/, "$1" + replacement);
+  }
+  if (dsl) {
+    const start = lines.findIndex(line => /^\s*routing\s*\{\s*(#.*)?$/.test(line)) + 1;
+    const block = additions.map(rule => renderRuleExprText(rule) + " -> " + rule.outbound);
+    let pos = start;
+    while (pos < lines.length && /^\s*(?:#|$|pname\(|l4proto\(udp\)\s*&&\s*dport\(123\)|dip\(geoip:private|domain\(geosite:private)/.test(lines[pos])) pos++;
+    lines.splice(pos, 0, ...block);
+    routing.rawDsl = lines.join("\n");
+  } else {
+    // Keep the built-in network exceptions ahead of presets, and presets ahead of CN catch-alls.
+    let pos = 0;
+    while (pos < 4 && /^default-route-[1-4]$/.test(routing.rules[pos]?.id)) pos++;
+    for (const rule of additions) {
+      const disabled = routing.rules.findIndex(r => r.enabled === false && key(r) === key(rule));
+      if (disabled >= 0) {
+        const [old] = routing.rules.splice(disabled, 1);
+        if (disabled < pos) pos--;
+        routing.rules.splice(pos++, 0, { ...old, enabled: true });
+      } else {
+        routing.rules.splice(pos, 0, { ...rule, id: `rt-${preset.id}-${Date.now()}-${pos}` });
+        pos++;
+      }
+    }
+  }
+  return { changed: true, message: [`已添加「${preset.title}」`, ...notes].join("，") };
+}
 
 // Evaluates candidate nodes matching a Group's pool (ignoring pinnedNodeTag so all selectable candidates show in Overview)
 export function matchNodesForGroup(group, allNodes) {

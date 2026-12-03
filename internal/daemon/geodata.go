@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,14 +32,14 @@ const (
 )
 
 var (
-	geoCgnatPrefix   = netip.MustParsePrefix("100.64.0.0/10")
-	geoNat64Prefix   = netip.MustParsePrefix("64:ff9b::/96")
-	geoSixToFour     = netip.MustParsePrefix("2002::/16")
-	geoTeredoPrefix  = netip.MustParsePrefix("2001::/32")
-	geoReservedV4    = netip.MustParsePrefix("240.0.0.0/4")
-	geoBenchV4       = netip.MustParsePrefix("198.18.0.0/15")
-	geoIetfProtoV4   = netip.MustParsePrefix("192.0.0.0/24")
-	hhmmPattern      = regexp.MustCompile(`^([01][0-9]|2[0-3]):([0-5][0-9])$`)
+	geoCgnatPrefix  = netip.MustParsePrefix("100.64.0.0/10")
+	geoNat64Prefix  = netip.MustParsePrefix("64:ff9b::/96")
+	geoSixToFour    = netip.MustParsePrefix("2002::/16")
+	geoTeredoPrefix = netip.MustParsePrefix("2001::/32")
+	geoReservedV4   = netip.MustParsePrefix("240.0.0.0/4")
+	geoBenchV4      = netip.MustParsePrefix("198.18.0.0/15")
+	geoIetfProtoV4  = netip.MustParsePrefix("192.0.0.0/24")
+	hhmmPattern     = regexp.MustCompile(`^([01][0-9]|2[0-3]):([0-5][0-9])$`)
 )
 
 // GeoFileStatus describes an on-disk GeoIP or GeoSite database file.
@@ -52,12 +54,14 @@ type GeoFileStatus struct {
 
 // GeoDataStatus aggregates local file metadata, schedule info, and active update progress.
 type GeoDataStatus struct {
-	Dir       string              `json:"dir"`
-	Updating  bool                `json:"updating"`
-	GeoIP     GeoFileStatus       `json:"geoip"`
-	GeoSite   GeoFileStatus       `json:"geosite"`
-	Config    model.GeoDataConfig `json:"config"`
-	NextRunAt string              `json:"nextRunAt,omitempty"`
+	HasTelegramIP bool                `json:"hasTelegramIP"`
+	HasAppleCN    bool                `json:"hasAppleCN"`
+	Dir           string              `json:"dir"`
+	Updating      bool                `json:"updating"`
+	GeoIP         GeoFileStatus       `json:"geoip"`
+	GeoSite       GeoFileStatus       `json:"geosite"`
+	Config        model.GeoDataConfig `json:"config"`
+	NextRunAt     string              `json:"nextRunAt,omitempty"`
 }
 
 // GeoSourceURLs holds resolved download and optional SHA-256 checksum URLs.
@@ -587,6 +591,54 @@ func inspectSingleGeoFile(dir, name string) GeoFileStatus {
 	return out
 }
 
+// Both V2Ray databases store length-delimited entries, with the code first.
+// Read only entry headers. Unknown formats use portable preset expressions.
+type geoCodeCache struct {
+	mu    sync.Mutex
+	file  os.FileInfo
+	found bool
+}
+
+func (c *geoCodeCache) contains(path, code string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > geoMaxSize {
+		return false
+	}
+	if c.file != nil && os.SameFile(c.file, info) && c.file.Size() == info.Size() && c.file.ModTime() == info.ModTime() {
+		return c.found
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var header [64]byte
+	for offset := int64(0); offset < info.Size(); {
+		n, err := f.ReadAt(header[:], offset)
+		if err != nil && err != io.EOF || n < 4 || header[0] != 0x0a {
+			return false
+		}
+		size, width := binary.Uvarint(header[1:n])
+		start := 1 + width
+		if width <= 0 || size < 2 || size > geoMaxSize || start+2 > n || header[start] != 0x0a {
+			return false
+		}
+		offset += int64(start) + int64(size)
+		length := int(header[start+1])
+		if offset > info.Size() || length+2 > int(size) || start+2+length > n {
+			return false
+		}
+		if strings.EqualFold(string(header[start+2:start+2+length]), code) {
+			c.file, c.found = info, true
+			return true
+		}
+	}
+	c.file, c.found = info, false
+	return false
+}
+
 // InspectGeoData returns live status for geoip.dat, geosite.dat, and configured schedule.
 func (m *Manager) InspectGeoData(cfg model.GeoDataConfig) GeoDataStatus {
 	norm, err := NormalizeGeoDataConfig(cfg)
@@ -617,12 +669,14 @@ func (m *Manager) InspectGeoData(cfg model.GeoDataConfig) GeoDataStatus {
 	}
 
 	return GeoDataStatus{
-		Dir:       dir,
-		Updating:  updating,
-		GeoIP:     inspectSingleGeoFile(dir, "geoip.dat"),
-		GeoSite:   inspectSingleGeoFile(dir, "geosite.dat"),
-		Config:    norm,
-		NextRunAt: nextRunStr,
+		HasTelegramIP: m.telegramIP.contains(filepath.Join(dir, "geoip.dat"), "telegram"),
+		HasAppleCN:    m.appleCN.contains(filepath.Join(dir, "geosite.dat"), "apple-cn"),
+		Dir:           dir,
+		Updating:      updating,
+		GeoIP:         inspectSingleGeoFile(dir, "geoip.dat"),
+		GeoSite:       inspectSingleGeoFile(dir, "geosite.dat"),
+		Config:        norm,
+		NextRunAt:     nextRunStr,
 	}
 }
 

@@ -19,6 +19,7 @@ import {
   REGION_OPTIONS,
   ROUTING_FIELDS,
   ROUTING_PRESETS,
+  insertRoutingPreset,
   matchNodesForGroup,
   buildGroupFilterPreview,
   renderRuleExprText,
@@ -103,7 +104,7 @@ async function loadBootstrap() {
     const data = await apiFetch("/api/v1/bootstrap");
     if (store.state && (store.dirty || store.applying)) return;
     store.state = normalizeState(data.state);
-    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.4";
+    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.5";
     store.updateRepo = data.updateRepo ?? store.state?.updateRepo ?? "";
     store.geoDataStatus = data.geoDataStatus || store.geoDataStatus;
     store.configDae = data.configDae || "";
@@ -2094,17 +2095,14 @@ function renderRules(root) {
     const id = root.querySelector("#rt-preset-sel").value;
     const preset = ROUTING_PRESETS.find((p) => p.id === id);
     if (!preset) return;
-    if (preset.ensureGroup && !store.state.groups.some((g) => g.name === preset.ensureGroup.name)) {
-      store.state.groups.push(JSON.parse(JSON.stringify(preset.ensureGroup)));
+    const result = insertRoutingPreset(preset, rt, store.state.groups, store.geoDataStatus);
+    if (result.error) return toast(result.error, "error");
+    toast(result.message, "success");
+    if (result.changed) {
+      checkDirtyState();
+      renderRules(root);
+      root.querySelector("#rt-preset-sel").value = id;
     }
-    let pos = Math.min(4, rt.rules.length);
-    for (const r of preset.rules) {
-      rt.rules.splice(pos++, 0, { id: `rt-${Date.now()}-${pos}`, ...JSON.parse(JSON.stringify(r)) });
-    }
-    if (rt.mode === "dsl") rt.rawDsl = renderRoutingDSLFromRules(rt.rules, rt.fallback);
-    checkDirtyState();
-    toast(`已插入「${preset.title}」`, "success");
-    renderRules(root);
   });
 
   root.querySelector("#rt-fb")?.addEventListener("change", (e) => { rt.fallback = e.target.value; checkDirtyState(); });
@@ -3495,9 +3493,9 @@ function renderSysLogs(container) {
           <div>
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="panel-title">DaeStudio 面板更新</span>
-              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.4")}</span>
+              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.5")}</span>
             </div>
-            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.4")} · 支持在线检测与 SHA-256 校验升级</div>
+            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.5")} · 支持在线检测与 SHA-256 校验升级</div>
           </div>
           <div class="toolbar">
             <a id="panel-release-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">发行说明</a>

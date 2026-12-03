@@ -79,6 +79,8 @@ type Manager struct {
 	consoleProgress bool
 	geoMu           sync.Mutex
 	geoUpdating     bool
+	telegramIP      geoCodeCache
+	appleCN         geoCodeCache
 	opMu            sync.Mutex
 }
 
