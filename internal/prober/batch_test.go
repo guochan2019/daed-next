@@ -71,7 +71,7 @@ func TestEntryRetriesSecondAddressAndAcceptsRemoteAlert(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	n := model.Node{Address: "test.invalid", Protocol: "trojan", Port: listener.Addr().(*net.TCPAddr).Port}
-	result := probeResolved(ctx, n, []netip.Addr{netip.IPv6Loopback(), netip.MustParseAddr("127.0.0.1")}, 0, Result{Status: "error"})
+	result := probeResolved(ctx, n, []netip.Addr{netip.IPv6Loopback(), netip.MustParseAddr("127.0.0.1")}, &net.Dialer{}, Result{Status: "error"})
 	if !result.Alive || result.Method != "tls-alert" || result.LatencyMs < 2 {
 		t.Fatalf("expected remote TLS alert on second address: %+v", result)
 	}

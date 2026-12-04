@@ -143,9 +143,8 @@ func recordLatency(r Result, d time.Duration, local bool) Result {
 	return r
 }
 
-func probeQUICUDP(ctx context.Context, ip netip.Addr, port int, timeout time.Duration, mark int) (time.Duration, error) {
+func probeQUICUDP(ctx context.Context, ip netip.Addr, port int, timeout time.Duration, dialer *net.Dialer) (time.Duration, error) {
 	target := net.JoinHostPort(ip.String(), strconv.Itoa(port))
-	dialer := &net.Dialer{Timeout: timeout, Control: markControl(mark)}
 	conn, err := dialer.DialContext(ctx, "udp", target)
 	if err != nil {
 		return 0, err
@@ -197,10 +196,10 @@ func probeEntry(parent context.Context, n model.Node, timeout time.Duration, mar
 		r.Error = err.Error()
 		return r
 	}
-	return probeResolved(ctx, n, ips, mark, r)
+	return probeResolved(ctx, n, ips, &net.Dialer{Control: markControl(mark)}, r)
 }
 
-func probeResolved(ctx context.Context, n model.Node, ips []netip.Addr, mark int, base Result) Result {
+func probeResolved(ctx context.Context, n model.Node, ips []netip.Addr, dialer *net.Dialer, base Result) Result {
 	deadline, _ := ctx.Deadline()
 	result := base
 	for i, ip := range ips {
@@ -210,7 +209,7 @@ func probeResolved(ctx context.Context, n model.Node, ips []netip.Addr, mark int
 		}
 		budget := time.Until(deadline) / time.Duration(len(ips)-i)
 		attempt, cancel := context.WithTimeout(ctx, budget)
-		result = probeAddress(attempt, n, ip, budget, mark, base)
+		result = probeAddress(attempt, n, ip, budget, dialer, base)
 		cancel()
 		if result.Status != "error" {
 			break
@@ -229,12 +228,12 @@ func remoteTLSAlert(err error) bool {
 	return errors.As(err, &alert)
 }
 
-func probeAddress(ctx context.Context, n model.Node, ip netip.Addr, timeout time.Duration, mark int, r Result) Result {
+func probeAddress(ctx context.Context, n model.Node, ip netip.Addr, timeout time.Duration, dialer *net.Dialer, r Result) Result {
 
 	switch strings.ToLower(strings.TrimSpace(n.Protocol)) {
 	case "hysteria", "hysteria2", "hy2", "tuic", "juicity":
 		r.Method = "quic"
-		d, qErr := probeQUICUDP(ctx, ip, n.Port, timeout, mark)
+		d, qErr := probeQUICUDP(ctx, ip, n.Port, timeout, dialer)
 		if qErr != nil {
 			r.Error = qErr.Error()
 			return r
@@ -246,9 +245,8 @@ func probeAddress(ctx context.Context, n model.Node, ip netip.Addr, timeout time
 	if useTLS {
 		r.Method = "tls"
 	}
-	d := net.Dialer{Timeout: timeout, Control: markControl(mark)}
 	start := time.Now()
-	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(n.Port)))
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(n.Port)))
 	if err != nil {
 		r.Error = err.Error()
 		return r
