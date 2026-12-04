@@ -15,16 +15,23 @@ import (
 )
 
 type ClientDevice struct {
-	IP            string `json:"ip"`
-	MAC           string `json:"mac"`
-	Hostname      string `json:"hostname"`
-	Interface     string `json:"interface"`
-	Online        bool   `json:"online"`
-	ActiveConns   int    `json:"activeConns"`
-	UploadBps     int64  `json:"uploadBps"`
-	DownloadBps   int64  `json:"downloadBps"`
-	TotalUpload   int64  `json:"totalUpload"`
-	TotalDownload int64  `json:"totalDownload"`
+	Routed        bool               `json:"routed"`
+	IP            string             `json:"ip"`
+	MAC           string             `json:"mac"`
+	Hostname      string             `json:"hostname"`
+	Interface     string             `json:"interface"`
+	Online        bool               `json:"online"`
+	ActiveConns   int                `json:"activeConns"`
+	UploadBps     int64              `json:"uploadBps"`
+	DownloadBps   int64              `json:"downloadBps"`
+	TotalUpload   int64              `json:"totalUpload"`
+	TotalDownload int64              `json:"totalDownload"`
+	Routes        []ClientRouteStat  `json:"routes,omitempty"`
+	RecentConns   []ClientRecentConn `json:"recentConns,omitempty"`
+}
+
+func (d ClientDevice) hasRoutedTraffic() bool {
+	return d.ActiveConns > 0 || d.TotalUpload > 0 || d.TotalDownload > 0 || len(d.Routes) > 0
 }
 
 type clientTable map[netip.Addr]*ClientDevice
@@ -93,11 +100,12 @@ func (d clientTable) arp(r io.Reader) {
 }
 
 type clientSample struct {
-	at      time.Time
-	devices clientTable
-	flows   map[flowKey]flowBytes
-	local   map[netip.Addr]bool
-	warning string
+	at        time.Time
+	devices   clientTable
+	flows     map[flowKey]flowBytes
+	local     map[netip.Addr]bool
+	warning   string
+	telemetry string
 }
 
 func clientCounterDelta(current, previous uint64) int64 {
@@ -265,20 +273,58 @@ func sampleClients(prev clientSample) clientSample {
 }
 
 // Clients shares one immutable snapshot across simultaneous dashboard requests.
-func (m *Manager) Clients() ([]ClientDevice, string) {
+func (m *Manager) Clients(level string, aliases map[string]string) ([]ClientDevice, string, string) {
+	enabled := level == "info" || level == "debug" || level == "trace"
 	if m.mockMode || runtime.GOOS != "linux" {
-		return []ClientDevice{
-			{"192.168.1.12", "02:11:22:33:44:12", "MacBook Pro", "br-lan", true, 34, 24576, 1824000, 36500000, 430000000},
-			{"192.168.1.18", "02:11:22:33:44:18", "iPhone", "br-lan", true, 12, 7800, 153000, 9760000, 81000000},
-			{"192.168.1.32", "02:11:22:33:44:32", "Apple TV", "br-lan", true, 8, 13400, 3820000, 21500000, 5080000000},
-			{"192.168.1.80", "02:11:22:33:44:80", "NAS", "", false, 0, 0, 0, 0, 0},
-		}, "模拟设备数据"
+		devices := []ClientDevice{
+			{IP: "192.168.1.12", MAC: "02:11:22:33:44:12", Hostname: "MacBook Pro", Interface: "br-lan", Online: true, ActiveConns: 34, UploadBps: 24576, DownloadBps: 1824000, TotalUpload: 36500000, TotalDownload: 430000000},
+			{IP: "192.168.1.18", MAC: "02:11:22:33:44:18", Hostname: "iPhone", Interface: "br-lan", Online: true, ActiveConns: 12, UploadBps: 7800, DownloadBps: 153000, TotalUpload: 9760000, TotalDownload: 81000000},
+			{IP: "192.168.1.32", MAC: "02:11:22:33:44:32", Hostname: "Apple TV", Interface: "br-lan", Online: true, ActiveConns: 8, UploadBps: 13400, DownloadBps: 3820000, TotalUpload: 21500000, TotalDownload: 5080000000},
+			{IP: "192.168.1.80", MAC: "02:11:22:33:44:80", Hostname: "NAS", Interface: "br-lan", Online: true},
+		}
+		for i := range devices {
+			devices[i].Routed = devices[i].hasRoutedTraffic()
+		}
+		if !enabled {
+			return devices, "模拟设备数据", "log_level_too_low"
+		}
+		mockRoutes(devices)
+		return devices, "模拟设备及连接数据", "mock"
 	}
 	m.traffic.ensureConntrackAcct()
-	return m.clients.snapshot(sampleClients)
+	list, warning, status := m.clients.snapshot(func(prev clientSample) clientSample {
+		sample := sampleClients(prev)
+		sample.telemetry = "log_level_too_low"
+		if enabled {
+			sample.telemetry = "no_log"
+			if path, system, err := activeCoreLog(); err == nil && !system {
+				sample.telemetry = sample.readRoutes(path)
+			}
+		}
+		return sample
+	})
+	// Cached samples are immutable. Apply the current aliases to a response copy.
+	devices := append([]ClientDevice{}, list...)
+	for i := range devices {
+		d := &devices[i]
+		if enabled {
+			d.Routes = append([]ClientRouteStat(nil), d.Routes...)
+			d.RecentConns = append([]ClientRecentConn(nil), d.RecentConns...)
+			d.resolveAliases(aliases)
+		} else {
+			d.Routes, d.RecentConns = nil, nil
+		}
+		d.Routed = d.hasRoutedTraffic()
+	}
+	if !enabled {
+		status = "log_level_too_low"
+	} else if status == "log_level_too_low" {
+		status = "waiting"
+	}
+	return devices, warning, status
 }
 
-func (t *clientTracker) snapshot(collect func(clientSample) clientSample) ([]ClientDevice, string) {
+func (t *clientTracker) snapshot(collect func(clientSample) clientSample) ([]ClientDevice, string, string) {
 	t.mu.Lock()
 	for t.pending != nil {
 		done := t.pending
@@ -287,9 +333,9 @@ func (t *clientTracker) snapshot(collect func(clientSample) clientSample) ([]Cli
 		t.mu.Lock()
 	}
 	if time.Since(t.cachedAt) < time.Second {
-		list, warning := t.list, t.last.warning
+		list, warning, status := t.list, t.last.warning, t.last.telemetry
 		t.mu.Unlock()
-		return list, warning
+		return list, warning, status
 	}
 	t.pending = make(chan struct{})
 	prev := t.last
@@ -307,5 +353,5 @@ func (t *clientTracker) snapshot(collect func(clientSample) clientSample) ([]Cli
 	close(t.pending)
 	t.pending = nil
 	t.mu.Unlock()
-	return list, next.warning
+	return list, next.warning, next.telemetry
 }

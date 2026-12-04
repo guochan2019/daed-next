@@ -39,19 +39,21 @@ func TestVisualPolicyBeforeIPv6Bypass(t *testing.T) {
 	add := func(expr, out string) {
 		st.Routing.Rules = append(st.Routing.Rules, model.RoutingRule{RawExpr: expr, Enabled: true, Outbound: out})
 	}
-	add("domain(geosite:cn)", "direct")
+	add("domain(full:safe.example.com)", "direct")
+	add("domain(full:ipv4.example.com)", "proxy")
 	add("mac('02:11:22:33:44:55')", "proxy")
 	add("dip(geoip:private, 224.0.0.0/3)", "direct")
 	add("domain(geosite:private)", "direct")
 	add("domain(geosite:category-ads-all)", "block")
 	add("sip('192.168.1.2')", "direct")
 	add("dport(443) && sip('fd00::10')", "proxy")
+	add("domain(geosite:cn)", "direct")
 	add("dip(geoip:cn)", "direct")
 	st.DNS.RequestRules = []model.DNSRule{{Enabled: true, Expr: "qname(geosite:cn)", Target: "alidns"}, {Enabled: true, Expr: "qname(geosite:category-ads-all)", Target: "reject"}}
 	p := &UCIPolicy{Mode: "cn_direct_block_foreign_aaaa"}
 	got := p.Render(st)
 	last := -1
-	for _, pattern := range []string{"qname(geosite:category-ads-all) -> reject", aaaaRule, "qname(geosite:cn) -> alidns", ProbeDirectRule, "dip(geoip:private", "domain(geosite:private)", "mac('02:11:22:33:44:55')", "domain(geosite:category-ads-all) -> block", "sip('192.168.1.2')", "dport(443) && sip('fd00::10')", ipv6Direct, "domain(geosite:cn)", "dip(geoip:cn)", "fallback: proxy"} {
+	for _, pattern := range []string{"qname(geosite:category-ads-all) -> reject", aaaaRule, "qname(geosite:cn) -> alidns", ProbeDirectRule, "dip(geoip:private", "domain(geosite:private)", "domain(full:safe.example.com)", "ipversion(4) && domain(full:ipv4.example.com) -> proxy", "mac('02:11:22:33:44:55')", "domain(geosite:category-ads-all) -> block", "sip('192.168.1.2')", "dport(443) && sip('fd00::10')", ipv6Direct, "domain(geosite:cn)", "dip(geoip:cn)", "fallback: proxy"} {
 		pos := strings.Index(got, pattern)
 		if pos <= last || strings.Count(got, pattern) != 1 {
 			t.Fatalf("missing, duplicated or misplaced %s\n%s", pattern, got)
@@ -86,5 +88,17 @@ func TestDNSAdRejectPrecedesManagedAAAAInDSL(t *testing.T) {
 	got := p.dnsDSL(raw, false)
 	if strings.Count(got, ads) != 1 || strings.Index(got, ads) >= strings.Index(got, aaaaRule) || !strings.Contains(got, "# keep") || !strings.Contains(got, "fallback: accept") {
 		t.Fatal(got)
+	}
+}
+
+func TestNodeAliasNamesFollowEnabledOrder(t *testing.T) {
+	st := model.AppState{Nodes: []model.Node{
+		{Enabled: true, Tag: "hk", Name: "香港", URI: "test://one"},
+		{Enabled: true, Tag: "hk", SubID: "gone", Name: "disabled", URI: "test://two"},
+		{Enabled: true, Tag: "hk", URI: "test://three"},
+	}}
+	names := NodeAliasNames(st)
+	if len(names) != 2 || names["hk"] != "香港" || names["hk_2"] != "hk" {
+		t.Fatal(names)
 	}
 }

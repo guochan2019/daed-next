@@ -1,6 +1,14 @@
 package model
 
-import "time"
+import (
+	"maps"
+	"time"
+)
+
+type ClientMeta struct {
+	Alias  string `json:"alias,omitempty"`
+	Hidden bool   `json:"hidden,omitempty"`
+}
 
 // AppState represents the complete persisted configuration & runtime metadata of daed-next.
 type AppState struct {
@@ -20,6 +28,8 @@ type AppState struct {
 	DNS                DNSConfig      `json:"dns"`
 	Routing            RoutingConfig  `json:"routing"`
 	Snapshots          []Snapshot     `json:"snapshots"`
+
+	ClientMeta map[string]ClientMeta `json:"clientMeta,omitempty"`
 }
 
 type GeoDataConfig struct {
@@ -205,6 +215,7 @@ type Snapshot struct {
 // Clone returns a deep copy of AppState so concurrent readers and writers never share slice backing arrays.
 func (st AppState) Clone() AppState {
 	cp := st
+	cp.ClientMeta = maps.Clone(st.ClientMeta)
 	cp.Global.LanInterfaces = append([]string(nil), st.Global.LanInterfaces...)
 	cp.Subscriptions = append([]Subscription(nil), st.Subscriptions...)
 	cp.Nodes = append([]Node(nil), st.Nodes...)

@@ -1719,12 +1719,11 @@ kbd {
   margin-top: 6px;
   overflow-wrap: anywhere;
 }
-#clients-view .panel-head { flex-wrap: wrap; gap: 10px; }
+#clients-view .section-top { margin-bottom: 14px; }
+#clients-view .panel-head { flex-wrap: wrap; gap: 10px; justify-content: flex-start; }
+#clients-view #client-route-filter { margin-left: auto; }
 #clients-view .panel-head input { flex: 1 1 220px; min-width: 0; max-width: 380px; }
 #clients-view .panel-head select { width: auto; max-width: 100%; }
-#clients-view .data-table { white-space: nowrap; font-variant-numeric: tabular-nums; }
-#clients-view .data-table b { display: block; white-space: normal; overflow-wrap: anywhere; min-width: 120px; max-width: 220px; }
-#clients-view td select { min-width: 112px; }
 #clients-view small { display: block; color: var(--text-sec); margin-top: 4px; }
 #clients-view .client-online { color: var(--success, #059669); }
 #clients-view .client-notice:not(:empty) { padding: 10px 18px; background: var(--bg-subtle); }
@@ -1738,3 +1737,105 @@ kbd {
 .daestudio-root .log-tools .toolbar { flex: 1 1 420px; min-width: 0; flex-wrap: wrap; }
 .daestudio-root #lg-source, .daestudio-root #lg-kernel { width: auto; }
 .daestudio-root #lg-clear { flex-shrink: 0; }
+
+/* Terminal routing and sampled connections */
+#clients-view .data-table { table-layout: fixed; font-variant-numeric: tabular-nums; font-size: 13px; }
+#clients-view .data-table :is(td, th) { padding: 14px; overflow-wrap: anywhere; white-space: normal; }
+#clients-view th:first-child { width: 21%; }
+#clients-view th:nth-child(2), #clients-view th:nth-child(3) { width: 15%; }
+#clients-view th:nth-child(4) { width: 25%; }
+#clients-view .client-row b { display: block; margin-bottom: 5px; font-size: 14px; }
+#clients-view .client-row select { width: 100%; min-width: 0; margin-top: 7px; }
+#clients-view .route-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-weight: 600; }
+#clients-view .route-pill, #clients-view .route-pending {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  border-radius: 999px; padding: 3px 9px; font-size: 12px; font-weight: 600;
+  background: var(--bg-subtle); color: var(--text-sec);
+}
+#clients-view .route-pill::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+#clients-view .route-group { background: var(--primary-bg); color: var(--primary); }
+#clients-view .route-direct { background: var(--ok-bg); color: var(--ok-text); }
+#clients-view .route-block, #clients-view .route-pending { background: var(--err-bg); color: var(--err); }
+#clients-view [data-details] {
+  cursor: pointer; background: transparent; border: 0; color: var(--primary);
+  padding: 6px 0 0; font: inherit; font-weight: 500;
+}
+@media (max-width: 1150px) {
+  #clients-view .data-table, #clients-view .data-table tbody { display: block; }
+  #clients-view .data-table thead { display: none; }
+  #clients-view .client-row {
+    display: grid; grid-template-columns: 1.4fr 1fr 1fr; padding: 14px;
+    gap: 12px; border-bottom: 1px solid var(--border);
+  }
+  #clients-view .client-row td { display: block; min-width: 0; padding: 0; border: 0; }
+  #clients-view .client-row td:nth-child(5) { grid-column: span 2; }
+  #clients-view .client-row td:nth-child(n+3)::before {
+    display: block; color: var(--text-sec); margin-bottom: 5px; font-size: 12px;
+  }
+  #clients-view .client-row td:nth-child(3)::before { content: "累计流量"; }
+  #clients-view .client-row td:nth-child(4)::before { content: "分配策略"; }
+  #clients-view .client-row td:nth-child(5)::before { content: "实时去向"; }
+}
+@media (max-width: 640px) {
+  #clients-view .panel-head select { flex: 1 1 140px; min-width: 0; }
+  #clients-view .client-row { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  #clients-view .client-row td:is(:first-child,:nth-child(4)) { grid-column: 1 / -1; }
+}
+#clients-view dialog {
+  box-sizing: border-box; width: min(420px, 95vw); max-height: 90vh; overflow: auto;
+  background: var(--bg-surface); color: var(--text); border: 1px solid var(--border);
+  border-radius: 14px; padding: 20px; box-shadow: var(--shadow-modal); margin: auto;
+}
+#clients-view dialog::backdrop { background: rgba(12,18,30,.38); }
+#clients-view #client-drawer {
+  position: fixed; inset: 0 0 0 auto; margin: 0; width: min(680px,100vw); max-width: 100vw;
+  height: 100%; max-height: 100%; border-radius: 16px 0 0 16px; overflow-wrap: anywhere;
+}
+@media (prefers-reduced-motion: no-preference) {
+  #clients-view #client-drawer[open] { animation: client-drawer-enter .16s ease-out; }
+  @keyframes client-drawer-enter { from { transform: translateX(24px); opacity: .7; } }
+}
+#clients-view dialog header, #clients-view .hidden-list > div, #clients-view .client-actions {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+#clients-view dialog header, #clients-view .hidden-list > div { justify-content: space-between; }
+#clients-view dialog h2, #clients-view dialog h3 { margin: 0 0 8px; }
+#clients-view dialog header > div { flex: 1; min-width: 0; }
+#clients-view .client-actions, #clients-view .conn-list, #clients-view .hidden-list { margin: 12px 0; }
+#clients-view .client-row { cursor: pointer; }
+#clients-view .client-row .client-actions { margin: 5px 0 0; }
+#clients-view .client-row .client-actions button { background: none; color: var(--text-sec); border: 0; cursor: pointer; padding: 2px; }
+#clients-view .has-hidden { color: var(--primary); border-color: var(--primary); }
+#clients-view dialog section { border-top: 1px solid var(--border); padding: 16px 0; }
+#clients-view .client-path { display: grid; gap: 8px; padding: 12px; background: var(--bg-subtle); border-radius: 10px; }
+#clients-view .client-path strong { color: var(--text-sec); font-size: 12px; }
+#clients-view .client-path select { max-width: 100%; width: auto; margin-top: 6px; }
+#clients-view .client-exit { display: grid; grid-template-columns: 1fr auto; gap: 4px; margin: 8px 0; }
+#clients-view .client-exit progress { width: 100%; height: 5px; grid-column: span 2; accent-color: var(--primary); }
+#clients-view [data-kind] { width: auto; }
+#clients-view [data-target] { flex: 1 1 140px; min-width: 0; }
+#clients-view .conn-list > div {
+  display: grid; grid-template-columns: .9fr 2fr .65fr 1fr 1.25fr; gap: 6px;
+  padding: 8px 0; align-items: center; border-bottom: 1px solid var(--border); font-size: 13px;
+}
+#clients-view .conn-head, #clients-view .conn-list time { color: var(--text-sec); }
+#clients-view .hidden-list > div { padding: 8px 0; border-bottom: 1px solid var(--border); }
+@media (max-width: 640px) {
+  #clients-view #client-drawer { width: 100vw; border-radius: 0; padding: 14px; }
+  #clients-view .conn-list > div { grid-template-columns: 1fr 2fr; }
+  #clients-view .conn-list .conn-head { display: none; }
+}
+
+.daestudio-root .health-notice {
+  padding: 10px 12px;
+  border: 1px solid var(--warn);
+  border-radius: 10px;
+  background: var(--warn-bg);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.daestudio-root .health-notice .chips { margin-top: 8px; }
+.daestudio-root .health-presets .chip-btn { font-size: 12px; padding: 5px 9px; }
+.daestudio-root #health-short { font-weight: 600; }

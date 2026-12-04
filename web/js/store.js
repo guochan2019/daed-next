@@ -9,7 +9,7 @@ export const store = {
   token: (() => { try { return localStorage.getItem("daed_next_token") || ""; } catch { return ""; } })(),
 
   state: null,
-  panelVersion: "v2.0.5",
+  panelVersion: "v2.0.6",
   updateRepo: "",
   geoDataStatus: null,
   geoUpdating: false,
@@ -36,7 +36,11 @@ export const store = {
   clients: [],
   clientsLoaded: false,
   clientWarning: "",
-  clientFilter: { keyword: "", sort: "downloadBps" },
+  clientFilter: { keyword: "", sort: "downloadBps", route: "all", scope: (() => {
+    try { return localStorage.getItem("daestudio_client_scope") === "all" ? "all" : "routed"; } catch { return "routed"; }
+  })() },
+  clientTelemetry: "waiting",
+  clientLogLevel: "",
   nodeFilter: {
     keyword: "",
     region: "ALL",
@@ -53,6 +57,7 @@ export const store = {
 
 const IF_MATCH_ENDPOINTS = new Set([
   "/api/v1/state",
+  "/api/v1/clients/meta",
   "/api/v1/auth/update",
   "/api/v1/core/update",
   "/api/v1/core/admin",
@@ -229,4 +234,10 @@ export async function copyTextSafe(text) {
   } catch (_) {
     return false;
   }
+}
+
+export function activeNodes(state = store.state) {
+  const sources = new Map((state.subscriptions || []).filter((s) => s.enabled).map((s) => [s.id, s.tag]));
+  return (state.nodes || []).filter((n) => n.enabled !== false && n.uri && (!n.subId || sources.has(n.subId)))
+    .map((n) => n.subId ? { ...n, subTag: sources.get(n.subId) } : n);
 }

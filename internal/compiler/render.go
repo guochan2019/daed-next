@@ -195,6 +195,20 @@ func nodeAliases(nodes []model.Node) []string {
 	return aliases
 }
 
+// NodeAliasNames uses the same enabled order and collision suffixes as node {}.
+func NodeAliasNames(st model.AppState) map[string]string {
+	nodes := EnabledNodes(st)
+	names := make(map[string]string, len(nodes))
+	for i, alias := range nodeAliases(nodes) {
+		name := strings.TrimSpace(nodes[i].Name)
+		if name == "" {
+			name = nodes[i].Tag
+		}
+		names[alias] = name
+	}
+	return names
+}
+
 // selectedNode returns the exact fixed node, including support for older saved tags.
 func selectedNode(group model.Group, nodes []model.Node) (int, error) {
 	found := -1
@@ -729,10 +743,13 @@ func renderConfig(st model.AppState, p *UCIPolicy, legacyOrder bool) string {
 			b.WriteString("    # [Auto:NodeDomains] 代理节点入口域名强制直连（防回环）\n")
 			b.WriteString(fmt.Sprintf("    domain(%s) -> must_direct\n", strings.Join(fullList, ", ")))
 		}
-		writeRule := func(r model.RoutingRule) {
+		writeRule := func(r model.RoutingRule, ipv4Only bool) {
 			expr := RenderRoutingRuleExpr(r)
 			if expr == "" {
 				return
+			}
+			if ipv4Only {
+				expr = "ipversion(4) && " + expr
 			}
 			if rName := sanitizeSingleLine(r.Name); rName != "" {
 				b.WriteString(fmt.Sprintf("    # %s\n", rName))
@@ -744,22 +761,33 @@ func renderConfig(st model.AppState, p *UCIPolicy, legacyOrder bool) string {
 			}
 		}
 		if bypass && !legacyOrder {
-			var buckets [3][]model.RoutingRule
+			// Keep network exemptions first. Preserve the user's order through
+			// the last enabled device/block rule, including explicit allowlists.
+			var ordered []model.RoutingRule
+			boundary := 0
 			for _, rule := range st.Routing.Rules {
 				priority := routingPriority(rule)
-				buckets[priority] = append(buckets[priority], rule)
+				if priority == 0 {
+					writeRule(rule, false)
+					continue
+				}
+				ordered = append(ordered, rule)
+				if priority == 1 && rule.Enabled {
+					boundary = len(ordered)
+				}
 			}
-			for priority, rules := range buckets {
-				if priority == 2 {
-					fmt.Fprintln(&b, "    "+ipv6Direct)
-				}
-				for _, rule := range rules {
-					writeRule(rule)
-				}
+			for _, rule := range ordered[:boundary] {
+				// Preserve IPv4 first-match order without sending ordinary IPv6
+				// connections through an explicitly disabled proxy path.
+				writeRule(rule, routingPriority(rule) == 2 && rule.Outbound != "direct" && rule.Outbound != "")
+			}
+			fmt.Fprintln(&b, "    "+ipv6Direct)
+			for _, rule := range ordered[boundary:] {
+				writeRule(rule, false)
 			}
 		} else {
 			for _, rule := range st.Routing.Rules {
-				writeRule(rule)
+				writeRule(rule, false)
 			}
 		}
 		fb := sanitizeDSLToken(st.Routing.Fallback)

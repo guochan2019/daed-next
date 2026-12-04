@@ -299,7 +299,11 @@ const telegramNetworks = [
   "'2001:67c:4e8::/48'", "'2001:b28:f23c::/48'", "'2a0a:f280::/32'",
 ].join(", ");
 
-export function isNetworkExemption(expr) {
+export function isNetworkExemption(expr, outbound) {
+  if (outbound === undefined) [expr, outbound] = expr.split("->");
+  outbound = outbound?.split("#")[0].trim();
+  if (outbound === "must_direct") return true;
+  if (outbound !== "direct") return false;
   const compact = expr.replace(/\s+/g, "");
   return /^(?:pname\(|l4proto\(udp\)&&dport\(123\)|dip\(geoip:private[,)]|domain\(geosite:private[,)])/.test(compact);
 }
@@ -307,7 +311,7 @@ export function isNetworkExemption(expr) {
 export function afterNetworkExemptions(rules) {
   let pos = 0;
   rules.forEach((rule, i) => {
-    if (isNetworkExemption(renderRuleExprText(rule))) pos = i + 1;
+    if (isNetworkExemption(renderRuleExprText(rule), rule.outbound)) pos = i + 1;
   });
   return pos;
 }
@@ -388,6 +392,55 @@ export function insertRoutingPreset(preset, routing, groups, geo) {
     }
   }
   return { changed: true, message: [`已添加「${preset.title}」`, ...notes].join("，") };
+}
+
+export function parseDurationSeconds(raw) {
+  if (typeof raw !== "string") return 0;
+  const text = raw.trim();
+  const units = { h: 3600, m: 60, s: 1, ms: 0.001 };
+  const part = /(\d+(?:\.\d+)?)(ms|h|m|s)/y;
+  let seconds = 0;
+  while (part.lastIndex < text.length) {
+    const match = part.exec(text);
+    if (!match) return 0;
+    seconds += Number(match[1]) * units[match[2]];
+  }
+  return Number.isFinite(seconds) ? seconds : 0;
+}
+
+export function estimateHealthCheckLoad(state, pool = []) {
+  const globalInterval = state.global?.checkInterval || "300s";
+  const groups = [];
+  let totalChecks = 0;
+  let minIntervalSec = 0;
+  for (const [index, group] of (state.groups || []).entries()) {
+    if (group.enabled === false) continue;
+    const interval = group.checkInterval || globalInterval;
+    const seconds = parseDurationSeconds(interval);
+    if (seconds > 0 && (!minIntervalSec || seconds < minIntervalSec)) minIntervalSec = seconds;
+
+    // Mirror selectedNode: an ID takes precedence over a legacy tag.
+    const pinned = group.policy === "fixed" && (group.pinnedNodeId || group.pinnedNodeTag);
+    const custom = group.mode === "raw" && group.rawFilterDsl?.trim();
+    let count = null;
+    if (pinned) {
+      const hits = pool.filter(n => n.enabled !== false &&
+        (group.pinnedNodeId ? n.id === group.pinnedNodeId : n.tag === group.pinnedNodeTag));
+      if (hits.length === 1) count = 1;
+    } else if (!custom) {
+      count = matchNodesForGroup(group, pool).length;
+    }
+    totalChecks += count ?? 0;
+    groups.push({ index, name: group.name, count, interval, seconds, fixed: Boolean(pinned && count === 1) });
+  }
+  const short = minIntervalSec > 0 && minIntervalSec < 120;
+  let riskLevel = "low";
+  if ((short && totalChecks >= 15) || (totalChecks >= 60 && minIntervalSec <= 300)) {
+    riskLevel = "high";
+  } else if (short || totalChecks >= 30 || groups.some(g => g.count >= 20)) {
+    riskLevel = "medium";
+  }
+  return { groups, totalChecks, globalInterval, minIntervalSec, riskLevel };
 }
 
 // Evaluates candidate nodes matching a Group's pool (ignoring pinnedNodeTag so all selectable candidates show in Overview)

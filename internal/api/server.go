@@ -375,6 +375,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/v1/auth/update", s.withAuth(s.withChange(s.handleAuthUpdate)))
 	mux.HandleFunc("GET /api/v1/bootstrap", s.withAuth(s.handleBootstrap))
+	mux.HandleFunc("POST /api/v1/clients/meta", s.withAuth(s.withChange(s.handleClientMeta)))
 	mux.HandleFunc("GET /api/v1/clients", s.withAuth(s.handleClients))
 	mux.HandleFunc("GET /api/v1/stats", s.withAuth(s.handleStats))
 	mux.HandleFunc("GET /api/v1/doctor", s.withAuth(s.handleDoctor))
@@ -826,9 +827,16 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClients(w http.ResponseWriter, r *http.Request) {
-	clients, warning := s.mgr.Clients()
+	s.mu.RLock()
+	level := s.state.Global.LogLevel
+	var aliases map[string]string
+	if level == "info" || level == "debug" || level == "trace" {
+		aliases = compiler.NodeAliasNames(s.state)
+	}
+	s.mu.RUnlock()
+	clients, warning, telemetry := s.mgr.Clients(level, aliases)
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "clients": clients, "warning": warning})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "clients": clients, "warning": warning, "logLevel": level, "routeTelemetry": telemetry})
 }
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
@@ -1206,6 +1214,7 @@ func (s *Server) saveCandidate(w http.ResponseWriter, state model.AppState, appl
 
 	s.mu.Lock()
 	livePrev := s.state.Clone()
+	candidate.ClientMeta = livePrev.ClientMeta
 	candidate.Auth = livePrev.Auth
 	candidate.UpdateRepo = livePrev.UpdateRepo
 	candidate.GeoData = livePrev.GeoData
@@ -1618,6 +1627,7 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	livePrev := s.state.Clone()
+	newState.ClientMeta = livePrev.ClientMeta
 	newState.Auth = livePrev.Auth
 	newState.UpdateRepo = livePrev.UpdateRepo
 	newState.GeoData = livePrev.GeoData
@@ -1787,6 +1797,7 @@ func (s *Server) handleRestoreSnapshot(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	livePrev := s.state.Clone()
+	restored.ClientMeta = livePrev.ClientMeta
 	restored.Auth = livePrev.Auth
 	restored.UpdateRepo = livePrev.UpdateRepo
 	restored.GeoData = livePrev.GeoData

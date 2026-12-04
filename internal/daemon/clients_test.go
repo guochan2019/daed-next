@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,7 +75,7 @@ func TestClientSnapshotSharesScan(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			list, _ := tracker.snapshot(collect)
+			list, _, _ := tracker.snapshot(collect)
 			if len(list) != 1 {
 				t.Error("expected one shared client")
 			}
@@ -114,5 +116,81 @@ func TestClientLocalFilteringDedupAndResume(t *testing.T) {
 	fresh := sample(resume, 2*time.Second, strings.Replace(flow, "bytes=400", "bytes=90200", 1))
 	if fresh.devices[ip].DownloadBps != 100 {
 		t.Fatal("incorrect baseline after resume")
+	}
+}
+
+func TestClientRouteLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dae.log")
+	ip := netip.MustParseAddr("192.168.1.12")
+	ip6 := netip.MustParseAddr("fd00::9")
+	sample := clientSample{devices: make(clientTable), local: map[netip.Addr]bool{netip.MustParseAddr("203.0.113.42"): true}}
+	d := sample.devices.device(ip)
+	d.MAC = "02:11:22:33:44:12"
+	other := sample.devices.device(ip6)
+	const log = `time="2026-12-04 15:00:00" level=info msg="192.168.1.12:51234 <-> www.google.com:443" dialer=hk_iepl_01 dscp=0 mac="02:11:22:33:44:12" network=tcp4 outbound=proxy
+time=15:00:02 level=debug msg="[fd00::9]:5081 <-> [2606:4700:4700::1111]:443" mac="02:11:22:33:44:12" dialer="node name" network="tcp6" outbound="streaming"
+time=15:00:03 level=info msg="[2001:db8::8]:5012 <-> example.org:443" dialer=hk_iepl_01 network=tcp6 mac=02:11:22:33:44:12 outbound=proxy
+time=15:00:04 msg="192.168.1.12:5019 <-> 1.1.1.1:53" network="udp4(DNS)" outbound=proxy
+time=15:00:05 msg="192.168.1.12:5019 <-> 8.8.8.8:53" network=udp4 _qname=test outbound=direct
+time=15:00:06 msg="192.168.1.12:5020 <-> 203.0.113.42:2023" outbound=direct
+time=15:00:06 msg="192.168.1.12:5020 <-> router.example.com:2023" ip="203.0.113.42:2023" outbound=direct
+[2026-12-04 15:00:07] DEBUG 192.168.1.12:51205 <-> example.net:443 dialer=hk_iepl_01 outbound=proxy network=tcp4
+ time=15:00:07 msg="192.168.1.12:5011 <-> 192.168.2.2:80" outbound=direct
+`
+	if err := os.WriteFile(path, []byte(strings.Replace(log, "outbound=proxy", "outbound=\x1b[31mproxy\x1b[0m", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if sample.readRoutes(path) != "active" {
+		t.Fatal("no routes")
+	}
+	d.resolveAliases(map[string]string{"hk_iepl_01": "香港专线"})
+	if len(d.Routes) != 1 || d.Routes[0].Hits != 3 || d.Routes[0].DialerName != "香港专线" || d.Routes[0].LastSeen != "2026-12-04 15:00:07" || len(d.RecentConns) != 3 || d.RecentConns[0].Target != "example.net:443" || d.RecentConns[1].Target != "example.org:443" || d.RecentConns[2].Time != "2026-12-04 15:00:00" || d.RecentConns[1].DialerName != "香港专线" {
+		t.Fatalf("%+v", d)
+	}
+	if len(other.RecentConns) != 1 || other.RecentConns[0].Network != "tcp6" || other.RecentConns[0].Dialer != "node name" || other.RecentConns[0].Outbound != "streaming" {
+		t.Fatalf("%+v", other)
+	}
+}
+
+func TestClientRouteWindowAndMissingLog(t *testing.T) {
+	s := clientSample{devices: make(clientTable)}
+	d := s.devices.device(netip.MustParseAddr("10.0.0.3"))
+	path := filepath.Join(t.TempDir(), "dae.log")
+	if s.readRoutes(path) != "no_log" || s.readRoutes(t.TempDir()) != "no_log" {
+		t.Fatal("missing or unreadable log")
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if s.readRoutes(path) != "waiting" {
+		t.Fatal("empty log")
+	}
+	line := "level=info msg=\"10.0.0.3:1144 <-> example.org:443\" outbound=direct\n"
+	suffix := strings.Repeat(line, 42)
+	truncated := strings.TrimSuffix(line, "\n")
+	data := line + strings.Repeat("x", 50) + truncated + strings.Repeat(" ", clientLogWindow-len(suffix)-len(truncated)-1) + "\n" + suffix
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if s.readRoutes(path) != "active" || len(d.RecentConns) != 30 || len(d.Routes) != 1 || d.Routes[0].Hits != 42 {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestClientRoutedSignalsAndExitLimit(t *testing.T) {
+	if (ClientDevice{Online: true, Interface: "br-lan"}).hasRoutedTraffic() {
+		t.Fatal("ARP alone marked as routed")
+	}
+	for _, d := range []ClientDevice{{ActiveConns: 1}, {TotalUpload: 1}, {TotalDownload: 1}, {Routes: []ClientRouteStat{{}}}} {
+		if !d.hasRoutedTraffic() {
+			t.Fatal(d)
+		}
+	}
+	var d ClientDevice
+	for _, tag := range strings.Fields("a b c d e f g h i a") {
+		d.record(ClientRecentConn{Outbound: "proxy", Dialer: tag})
+	}
+	if len(d.Routes) != 8 || d.Routes[0].Hits != 2 || len(d.RecentConns) != 10 {
+		t.Fatal(d)
 	}
 }

@@ -1,9 +1,10 @@
-import { renderClients, refreshClients } from "./clients.js";
+import { renderClients, refreshClients, rememberClientPolicies } from "./clients.js";
 import { showClashImport } from "./clash-import.js";
 import { bindCoreAdmin } from "./core-admin.js";
 import { renderNodeCards, expandNodeList } from "./node-cards.js";
 import {
   store,
+  activeNodes,
   apiFetch,
   toast,
   formatBytes,
@@ -22,6 +23,8 @@ import {
   ROUTING_PRESETS,
   insertRoutingPreset,
   matchNodesForGroup,
+  estimateHealthCheckLoad,
+  parseDurationSeconds,
   buildGroupFilterPreview,
   renderRuleExprText,
   renderRoutingDSLFromRules,
@@ -49,7 +52,7 @@ let lastServerPool = null;
 
 // Keep array order (routing priority), but ignore object insertion order.
 function configurationSnapshot(state) {
-  const { revision, updatedAt, snapshots, auth, geoData, updateRepo, ...config } = state;
+  const { revision, updatedAt, snapshots, auth, geoData, updateRepo, clientMeta, ...config } = state;
   config.ipv6Mode ||= "cn_direct_block_foreign_aaaa";
   config.ipv6Proxy = Boolean(config.ipv6Proxy);
   const select = (row, keys) => Object.fromEntries(keys.filter(key => key in row).map(key => [key, row[key]]));
@@ -71,6 +74,7 @@ function configurationSnapshot(state) {
 
 function saveBaseline(pending = false) {
   savedSnapshot = configurationSnapshot(store.state);
+  rememberClientPolicies(store.state);
   rememberServerPool(store.state);
   pendingApply = pending;
   failedSnapshot = null;
@@ -111,7 +115,7 @@ async function loadBootstrap() {
       const result = cached.get(node.id);
       if (result) measurements.set(node.id, { ...result, uri: node.uri });
     }
-    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.5";
+    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.6";
     store.updateRepo = data.updateRepo ?? store.state?.updateRepo ?? "";
     store.geoDataStatus = data.geoDataStatus || store.geoDataStatus;
     store.configDae = data.configDae || "";
@@ -160,11 +164,11 @@ function startTelemetryLoop() {
   statsTimer = setInterval(async () => {
     if (!store.state || statsPending || document.hidden || store.applying) return;
     statsPending = true;
-    if (store.activeTab === "clients") refreshClients();
     try {
       const showLogs = store.activeTab === "system" && store.systemSubTab === "logs";
       const data = await apiFetch("/api/v1/stats?logs=" + (showLogs ? "1" : "0"));
-      const modalOpen = !document.getElementById("modal-overlay")?.classList.contains("hidden");
+      const modalOpen = !document.getElementById("modal-overlay")?.classList.contains("hidden") ||
+        !!document.querySelector("#clients-view dialog[open], #clients-view .client-row select:focus");
       if (
         data.revision &&
         store.state?.revision &&
@@ -256,19 +260,15 @@ function mergePoolFromServerState(serverState, nextConfigDae = "") {
     }
     store.state.revision = normalized.revision;
     store.state.updatedAt = normalized.updatedAt;
+    store.state.clientMeta = normalized.clientMeta;
   }
   rememberServerPool(normalized);
   reconcileGroupsWithActivePool();
 }
 
 
-function activeNodes(state = store.state) {
-  const sources = new Map((state.subscriptions || []).filter((s) => s.enabled).map((s) => [s.id, s.tag]));
-  return (state.nodes || []).filter((n) => n.enabled !== false && n.uri && (!n.subId || sources.has(n.subId)))
-    .map((n) => n.subId ? { ...n, subTag: sources.get(n.subId) } : n);
-}
-
 function normalizeState(state) {
+  if (!state.clientMeta || typeof state.clientMeta !== "object" || Array.isArray(state.clientMeta)) state.clientMeta = {};
   for (const key of ["subscriptions", "nodes", "groups", "snapshots"]) state[key] ??= [];
   return state;
 }
@@ -485,7 +485,14 @@ function setText(id, val) {
   if (el) el.textContent = String(val);
 }
 
+let clientTimer;
 function switchTab(tab) {
+  clearInterval(clientTimer);
+  if (tab === "clients") {
+    clientTimer = setInterval(() => {
+      if (!document.hidden && !store.applying && store.state) refreshClients();
+    }, 2000);
+  }
   store.activeTab = tab;
   document.querySelectorAll(".nav-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === tab);
@@ -525,7 +532,8 @@ function bindGlobalEvents() {
   });
 
   window.addEventListener("keydown", (e) => {
-    const modalOpen = !document.getElementById("modal-overlay")?.classList.contains("hidden");
+    const modalOpen = !document.getElementById("modal-overlay")?.classList.contains("hidden") ||
+      !!document.querySelector("#clients-view dialog[open]");
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
       e.preventDefault();
       if (!modalOpen) saveState(true);
@@ -1583,12 +1591,40 @@ function openNodeModal(existing) {
 // 3. Strategy Groups (Clean Master-Detail Split)
 // ============================================================================
 
+function healthEstimate(load) {
+  const unknown = load.groups.filter(g => g.count == null).length;
+  const known = load.groups.length - unknown;
+  if (!known && unknown) return "当前策略组的探测量无法估算";
+  const note = unknown ? `，另有 ${unknown} 个组无法估算` : "";
+  return `启用组各检查一轮，预计共探测 ${load.totalChecks} 节点次${note}`;
+}
+
+function healthNotice(load, current, group) {
+  if (!current || current.fixed || load.riskLevel === "low") return "";
+  const seconds = parseDurationSeconds(load.globalInterval);
+  const target = seconds >= 600 ? "1800s" : "600s";
+  const mode = group.policy === "fixed" ? "固定索引" : group.policy === "random" ? "随机选路" : "自动测速";
+  const summary = current.count == null ? "本组探测量无法估算" : `本组${mode}命中 ${current.count} 个节点`;
+  const override = group.checkInterval ? "（组内单独设置，优先于全局周期）" : "";
+  return `<aside class="health-notice" id="g-health">
+    <strong>${summary}，周期 ${escapeHTML(current.interval)}${override}</strong>
+    <div>${healthEstimate(load)}。部分机场限制短时并发连接，建议按地区或关键词缩小范围、固定单个节点，或拉长检测周期。</div>
+    <div class="chips">
+      ${seconds < 1800 ? `<button type="button" class="btn btn-sm" data-health-extend="${target}">拉长检测周期至 ${target}</button>` : ""}
+      <button type="button" class="btn btn-sm" id="g-health-settings">前往核心参数调整</button>
+    </div>
+  </aside>`;
+}
+
 function renderGroups(root) {
   const groups = store.state.groups || [];
   if (store.selectedGroupIdx >= groups.length) store.selectedGroupIdx = 0;
   const g = groups[store.selectedGroupIdx];
   const pool = activeNodes();
-  const matched = g ? matchNodesForGroup(g, pool) : [];
+  const load = estimateHealthCheckLoad(store.state, pool);
+  const details = new Map(load.groups.map(item => [item.index, item]));
+  const current = details.get(store.selectedGroupIdx);
+  const countLabel = item => !item ? "已停用" : item.count ?? "未知";
   const dslPreview = g ? buildGroupFilterPreview(g, pool, store.state.subscriptions) : "";
 
   root.innerHTML = `
@@ -1607,7 +1643,7 @@ function renderGroups(root) {
             (item, idx) => `
             <button class="group-nav-item ${idx === store.selectedGroupIdx ? "active" : ""}" data-g-nav="${idx}">
               <span class="mono">${escapeHTML(item.name)}</span>
-              <span class="tag mono">${matchNodesForGroup(item, activeNodes()).length}</span>
+              <span class="tag mono">${countLabel(details.get(idx))}</span>
             </button>
           `
           )
@@ -1693,8 +1729,9 @@ function renderGroups(root) {
             </div>`
           }
 
+          ${healthNotice(load, current, g)}
           <div class="field full">
-            <label class="field-label">生成的配置语法预览 (当前命中 ${matched.length} 个节点)</label>
+            <label class="field-label">生成的配置语法预览（${current?.count != null ? `当前命中 ${current.count} 个节点` : countLabel(current)}）</label>
             <pre class="code-area mono" style="min-height:64px;padding:10px 12px;">${escapeHTML(dslPreview)}</pre>
           </div>
         </div>
@@ -1727,6 +1764,20 @@ function renderGroups(root) {
 
   if (!g) return;
   g.filter = g.filter || {};
+
+  root.querySelector("[data-health-extend]")?.addEventListener("click", event => {
+    store.state.global.checkInterval = event.currentTarget.dataset.healthExtend;
+    checkDirtyState();
+    renderGroups(root);
+    toast("已修改全局检测周期，请点击「保存并应用」生效", "success");
+  });
+  root.querySelector("#g-health-settings")?.addEventListener("click", () => {
+    store.systemSubTab = "netdns";
+    switchTab("system");
+    const input = document.getElementById("s-chkint");
+    input.focus({ preventScroll: true });
+    input.scrollIntoView({ block: "center" });
+  });
 
   root.querySelector("#g-del")?.addEventListener("click", () => {
     openDeleteGroupModal(store.selectedGroupIdx, root);
@@ -1769,6 +1820,7 @@ function renderGroups(root) {
   root.querySelector("#g-desc")?.addEventListener("input", (e) => { g.description = e.target.value; checkDirtyState(); });
   root.querySelector("#g-raw")?.addEventListener("input", (e) => { g.rawFilterDsl = e.target.value; checkDirtyState(); });
 
+  root.querySelector("#g-raw")?.addEventListener("change", () => renderGroups(root));
   root.querySelectorAll("[data-g-source]").forEach(b => b.onclick = () => {
     g.filter.subIds = toggleItem(g.filter.subIds || [], b.dataset.gSource);
     g.filter.subTags = [];
@@ -2405,8 +2457,14 @@ function renderSysNetDNS(container) {
             </select>
           </div>
           <div class="field">
-            <label class="field-label">节点健康检测周期</label>
-            <input id="s-chkint" class="input mono" value="${escapeHTML(g.checkInterval)}" />
+            <label class="field-label" for="s-chkint">节点健康检测周期</label>
+            <input id="s-chkint" class="input mono" value="${escapeHTML(g.checkInterval)}" aria-describedby="health-estimate health-short" />
+            <div class="chips health-presets">
+              ${[["300s", "默认"], ["600s", "推荐防风控"], ["1800s", "超低频"]].map(([value, label]) =>
+                `<button type="button" class="chip-btn" data-interval="${value}">${value} (${label})</button>`).join("")}
+            </div>
+            <div class="field-hint" id="health-estimate"></div>
+            <div class="health-notice" role="status" id="health-short" hidden></div>
           </div>
           <div class="field">
             <label class="field-label">TProxy 端口</label>
@@ -2592,7 +2650,38 @@ function renderSysNetDNS(container) {
   bindG("#s-dial", (el) => (g.dialMode = el.value));
   bindG("#s-tls", (el) => (g.tlsImplementation = el.value));
   bindG("#s-loglvl", (el) => (g.logLevel = el.value));
-  bindG("#s-chkint", (el) => (g.checkInterval = el.value.trim()));
+  const interval = container.querySelector("#s-chkint");
+  const presets = container.querySelectorAll("[data-interval]");
+  const load = estimateHealthCheckLoad(store.state, activeNodes());
+  const overrides = load.groups.filter(item => store.state.groups[item.index].checkInterval);
+  const overrideHint = overrides.length ? ` ${overrides.length} 个组使用独立周期。` : "";
+  container.querySelector("#health-estimate").textContent =
+    healthEstimate(load) + "。固定单节点组仅计 1 次，同一节点跨组重复计入。" + overrideHint;
+  function updateIntervalHint() {
+    const seconds = parseDurationSeconds(interval.value);
+    for (const button of presets) {
+      const active = seconds === parseDurationSeconds(button.dataset.interval);
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", String(active));
+    }
+    const warning = container.querySelector("#health-short");
+    const globalShort = seconds > 0 && seconds < 120;
+    const groupShort = overrides.some(item => item.seconds > 0 && item.seconds < 120);
+    warning.hidden = !globalShort && !groupShort;
+    warning.textContent = (groupShort ? "有策略组的独立周期低于 120s。" : "") +
+      "周期过短易触发机场连接数限制，建议 ≥ 300s";
+  }
+  bindG("#s-chkint", el => {
+    g.checkInterval = el.value.trim();
+    updateIntervalHint();
+  });
+  for (const button of presets) {
+    button.onclick = () => {
+      interval.value = button.dataset.interval;
+      interval.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+  }
+  updateIntervalHint();
   bindG("#s-tport", (el) => (g.tproxyPort = Number(el.value) || 12345));
   bindG("#s-autokern", (el) => (g.autoConfigKernelParameter = el.checked));
   bindG("#s-nowait", (el) => (g.disableWaitingNetwork = el.checked));
@@ -3521,9 +3610,9 @@ function renderSysLogs(container) {
           <div>
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="panel-title">DaeStudio 面板更新</span>
-              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.5")}</span>
+              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.6")}</span>
             </div>
-            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.5")} · 支持在线检测与 SHA-256 校验升级</div>
+            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.6")} · 支持在线检测与 SHA-256 校验升级</div>
           </div>
           <div class="toolbar">
             <a id="panel-release-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">发行说明</a>
