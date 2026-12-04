@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -196,7 +197,39 @@ func probeEntry(parent context.Context, n model.Node, timeout time.Duration, mar
 		r.Error = err.Error()
 		return r
 	}
-	ip := ips[0]
+	return probeResolved(ctx, n, ips, mark, r)
+}
+
+func probeResolved(ctx context.Context, n model.Node, ips []netip.Addr, mark int, base Result) Result {
+	deadline, _ := ctx.Deadline()
+	result := base
+	for i, ip := range ips {
+		if ctx.Err() != nil {
+			result.Error = ctx.Err().Error()
+			break
+		}
+		budget := time.Until(deadline) / time.Duration(len(ips)-i)
+		attempt, cancel := context.WithTimeout(ctx, budget)
+		result = probeAddress(attempt, n, ip, budget, mark, base)
+		cancel()
+		if result.Status != "error" {
+			break
+		}
+	}
+	return result
+}
+
+func remoteTLSAlert(err error) bool {
+	var alert tls.AlertError
+	var op *net.OpError
+	// TCP TLS wraps the private tls.alert in a remote net.OpError.
+	if errors.As(err, &op) {
+		return op.Op == "remote error" && strings.HasPrefix(op.Err.Error(), "tls:")
+	}
+	return errors.As(err, &alert)
+}
+
+func probeAddress(ctx context.Context, n model.Node, ip netip.Addr, timeout time.Duration, mark int, r Result) Result {
 
 	switch strings.ToLower(strings.TrimSpace(n.Protocol)) {
 	case "hysteria", "hysteria2", "hy2", "tuic", "juicity":
@@ -235,6 +268,13 @@ func probeEntry(parent context.Context, n model.Node, timeout time.Duration, mar
 		})
 		tlsStart := time.Now()
 		if err = c.HandshakeContext(ctx); err != nil {
+			if remoteTLSAlert(err) {
+				r = recordLatency(r, time.Since(tlsStart), false)
+				if r.Alive {
+					r.Method = "tls-alert"
+				}
+				return r
+			}
 			r.Error = fmt.Sprintf("TLS 握手失败：%v", err)
 			return r
 		}

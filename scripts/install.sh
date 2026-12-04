@@ -59,16 +59,25 @@ elif [ -n "$REPO" ]; then
     echo "[下载] 正在获取 DaeStudio ($ARCH) 二进制与 SHA-256 校验文件..."
     DL_OK=0
     SUM_URL="https://github.com/$REPO/releases/latest/download/SHA256SUMS"
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 7 --max-time 90 "$SUM_URL" -o "$INSTALL_TMP/SHA256SUMS"
-    else
-        wget -q -T 90 -O "$INSTALL_TMP/SHA256SUMS" "$SUM_URL"
-    fi
-    EXPECTED="$(awk -v name="daed-next-linux-$ARCH" '$2 == name {print $1}' "$INSTALL_TMP/SHA256SUMS")"
-    if ! printf '%s\n' "$EXPECTED" | grep -Eq '^[0-9a-f]{64}$'; then
-        echo "[错误] 官方校验清单缺少当前架构摘要"; exit 1
+    EXPECTED=""
+    for SUM_PFX in "https://gh-proxy.com/" "https://hk.gh-proxy.com/" "https://ghfast.top/" ""; do
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 7 --max-time 20 "${SUM_PFX}$SUM_URL" -o "$INSTALL_TMP/SHA256SUMS" || continue
+        else
+            wget -T 20 -O "$INSTALL_TMP/SHA256SUMS" "${SUM_PFX}$SUM_URL" || continue
+        fi
+        EXPECTED="$(awk -v name="daed-next-linux-$ARCH" '$2 == name {count++; hash=$1} END {if (count==1) print hash}' "$INSTALL_TMP/SHA256SUMS")"
+        if printf '%s\n' "$EXPECTED" | grep -Eq '^[0-9a-f]{64}$'; then
+            break
+        fi
+        EXPECTED=""
+    done
+    if [ -z "$EXPECTED" ]; then
+        echo "[错误] 所有来源均未获取有效的当前架构 SHA-256 校验值"; exit 1
     fi
     for PFX in "https://gh-proxy.com/" "https://hk.gh-proxy.com/" "https://ghfast.top/" ""; do
+        # Do not trust the same third-party mirror for both the manifest and binary.
+        if [ -n "$PFX" ] && [ "$PFX" = "$SUM_PFX" ]; then continue; fi
         BIN_URL="${PFX}https://github.com/$REPO/releases/latest/download/daed-next-linux-$ARCH"
         rm -f "$INSTALL_TMP/daed-next-bin"
         if command -v curl >/dev/null 2>&1; then
@@ -172,8 +181,13 @@ start_service() {
 }
 
 reload_service() {
-    local pid
-    pid="$(pgrep -f "^$PROG run" | head -n1)"
+    local pid=""
+    if command -v pgrep >/dev/null 2>&1; then
+        pid="$(pgrep -f "^$PROG run" | head -n1)"
+    fi
+    if [ -z "$pid" ] && command -v pidof >/dev/null 2>&1; then
+        pid="$(pidof dae | awk '{print $1}')"
+    fi
     if [ -n "$pid" ]; then
         "$PROG" reload "$pid"
     else

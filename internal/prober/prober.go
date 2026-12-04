@@ -32,39 +32,57 @@ type SiteCheck struct {
 
 // ProbeNodes uses dae's native HTTP check when the active node is available.
 func ProbeNodes(ctx context.Context, nodes []model.Node, timeout time.Duration, mark int) []Result {
+	if len(nodes) == 0 {
+		return []Result{}
+	}
 	native := discoverNative(ctx)
-	concurrency := 20
-	if native != nil {
-		concurrency = 4
+	if native == nil {
+		return runEntryBatch(ctx, nodes, timeout, mark)
 	}
 	results := make([]Result, len(nodes))
+	parallel(ctx, len(nodes), 4, func(i int) {
+		if result, handled := native.probe(ctx, nodes[i]); handled {
+			results[i] = result
+		}
+	})
+	var fallback []model.Node
+	var indices []int
+	for i, r := range results {
+		if r.Status == "" {
+			fallback = append(fallback, nodes[i])
+			indices = append(indices, i)
+		}
+	}
+	if len(fallback) > 0 {
+		for j, r := range runEntryBatch(ctx, fallback, timeout, mark) {
+			results[indices[j]] = r
+		}
+	}
+	return results
+}
+
+func parallel(ctx context.Context, count, limit int, work func(int)) {
 	var wg sync.WaitGroup
 	jobs := make(chan int)
-	for i := 0; i < min(concurrency, len(nodes)); i++ {
+	for range min(limit, count) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
-				node := nodes[i]
-				if native != nil {
-					if result, handled := native.probe(ctx, node); handled {
-						results[i] = result
-						continue
-					}
-				}
-				results[i] = runEntry(ctx, node, timeout, mark)
+				work(i)
 			}
 		}()
 	}
-	for i := range nodes {
-		if ctx.Err() != nil {
-			break
+send:
+	for i := range count {
+		select {
+		case <-ctx.Done():
+			break send
+		case jobs <- i:
 		}
-		jobs <- i
 	}
 	close(jobs)
 	wg.Wait()
-	return results
 }
 
 // ProbeConnectivity tests real HTTP/HTTPS connectivity from the router to domestic and global endpoints.

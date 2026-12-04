@@ -410,9 +410,41 @@ func RenderRoutingRuleExpr(r model.RoutingRule) string {
 	return fmt.Sprintf("%s -> %s", condStr, outbound)
 }
 
-// RenderConfig compiles the full AppState into a standard, well-commented config.dae document.
-func RenderConfig(st model.AppState) string { return renderConfig(st, nil) }
-func renderConfig(st model.AppState, p *UCIPolicy) string {
+// System exceptions must remain ahead of device-wide proxy or block rules.
+func routingPriority(rule model.RoutingRule) int {
+	line := RenderRoutingRuleExpr(rule)
+	expr, outbound, _ := strings.Cut(line, " -> ")
+	compact := strings.Join(strings.Fields(expr), "")
+	if outbound == "must_direct" || (outbound == "direct" &&
+		(strings.HasPrefix(compact, "pname(") || compact == "l4proto(udp)&&dport(123)" ||
+			strings.HasPrefix(compact, "dip(geoip:private,") || compact == "dip(geoip:private)" ||
+			strings.HasPrefix(compact, "domain(geosite:private,") || compact == "domain(geosite:private)")) {
+		return 0
+	}
+	if outbound == "block" {
+		return 1
+	}
+	for _, term := range splitTopLevelAnd(expr) {
+		term = strings.TrimSpace(term)
+		if strings.HasPrefix(term, "mac(") || strings.HasPrefix(term, "sip(") {
+			return 1
+		}
+	}
+	return 2
+}
+
+func HasProbeDirectRule(config string) bool {
+	for _, line := range strings.Split(extractTopLevelBlocks(config)["routing"], "\n") {
+		if strings.Join(strings.Fields(stripInlineComment(line)), "") == "pname(daestudio-probe)->must_direct" {
+			return true
+		}
+	}
+	return false
+}
+
+// RenderConfig compiles the application state into a config.dae document.
+func RenderConfig(st model.AppState) string { return renderConfig(st, nil, false) }
+func renderConfig(st model.AppState, p *UCIPolicy, legacyOrder bool) string {
 	isDirectFallback := st.DirectWithoutNodes && len(EnabledNodes(st)) == 0
 	st = runtimeState(st)
 	var b strings.Builder
@@ -516,7 +548,7 @@ func renderConfig(st model.AppState, p *UCIPolicy) string {
 	if st.DNS.Mode == "dsl" && strings.TrimSpace(st.DNS.RawDSL) != "" {
 		raw := unwrapBlockBody(st.DNS.RawDSL, "dns")
 		if p != nil {
-			raw = p.dnsDSL(raw)
+			raw = p.dnsDSL(raw, legacyOrder)
 		}
 		for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
 			b.WriteString("    " + line + "\n")
@@ -541,7 +573,31 @@ func renderConfig(st model.AppState, p *UCIPolicy) string {
 		b.WriteString("    }\n")
 		b.WriteString("    routing {\n")
 		b.WriteString("        request {\n")
-		if p != nil && !p.Proxy && p.Mode == "cn_direct_block_foreign_aaaa" {
+		writeDNSRule := func(r model.DNSRule) {
+			expr := sanitizeDSLToken(r.Expr)
+			target := sanitizeDSLToken(r.Target)
+			if expr == "" || target == "" {
+				return
+			}
+			if comment := sanitizeSingleLine(r.Comment); comment != "" {
+				b.WriteString(fmt.Sprintf("            # %s\n", comment))
+			}
+			if r.Enabled {
+				b.WriteString(fmt.Sprintf("            %s -> %s\n", expr, target))
+			} else {
+				b.WriteString(fmt.Sprintf("            # [Disabled] %s -> %s\n", expr, target))
+			}
+		}
+		injectAAAA := p != nil && !p.Proxy && p.Mode == "cn_direct_block_foreign_aaaa"
+		beforeAAAA := func(r model.DNSRule) bool {
+			return injectAAAA && !legacyOrder && r.Enabled && r.Target == "reject" && strings.Join(strings.Fields(r.Expr), "") == "qname(geosite:category-ads-all)"
+		}
+		if injectAAAA {
+			for _, r := range st.DNS.RequestRules {
+				if beforeAAAA(r) {
+					writeDNSRule(r)
+				}
+			}
 			fmt.Fprintln(&b, "            "+aaaaRule)
 		}
 
@@ -557,18 +613,8 @@ func renderConfig(st model.AppState, p *UCIPolicy) string {
 		}
 
 		for _, r := range st.DNS.RequestRules {
-			expr := sanitizeDSLToken(r.Expr)
-			target := sanitizeDSLToken(r.Target)
-			if expr == "" || target == "" {
-				continue
-			}
-			if comment := sanitizeSingleLine(r.Comment); comment != "" {
-				b.WriteString(fmt.Sprintf("            # %s\n", comment))
-			}
-			if r.Enabled {
-				b.WriteString(fmt.Sprintf("            %s -> %s\n", expr, target))
-			} else {
-				b.WriteString(fmt.Sprintf("            # [Disabled] %s -> %s\n", expr, target))
+			if !beforeAAAA(r) {
+				writeDNSRule(r)
 			}
 		}
 		reqFb := sanitizeDSLToken(st.DNS.RequestFallback)
@@ -663,10 +709,12 @@ func renderConfig(st model.AppState, p *UCIPolicy) string {
 
 	// 6. Routing Block
 	b.WriteString("routing {\n    " + ProbeDirectRule + "\n")
-	if p != nil && !p.Proxy {
+	bypass := p != nil && !p.Proxy
+	rawRouting := st.Routing.Mode == "dsl" && strings.TrimSpace(st.Routing.RawDSL) != ""
+	if bypass && (rawRouting || legacyOrder) {
 		fmt.Fprintln(&b, "    "+ipv6Direct)
 	}
-	if st.Routing.Mode == "dsl" && strings.TrimSpace(st.Routing.RawDSL) != "" {
+	if rawRouting {
 		for _, line := range strings.Split(strings.TrimSpace(unwrapBlockBody(st.Routing.RawDSL, "routing")), "\n") {
 			if strings.TrimSpace(line) != ProbeDirectRule {
 				b.WriteString("    " + line + "\n")
@@ -681,10 +729,10 @@ func renderConfig(st model.AppState, p *UCIPolicy) string {
 			b.WriteString("    # [Auto:NodeDomains] 代理节点入口域名强制直连（防回环）\n")
 			b.WriteString(fmt.Sprintf("    domain(%s) -> must_direct\n", strings.Join(fullList, ", ")))
 		}
-		for _, r := range st.Routing.Rules {
+		writeRule := func(r model.RoutingRule) {
 			expr := RenderRoutingRuleExpr(r)
 			if expr == "" {
-				continue
+				return
 			}
 			if rName := sanitizeSingleLine(r.Name); rName != "" {
 				b.WriteString(fmt.Sprintf("    # %s\n", rName))
@@ -693,6 +741,25 @@ func renderConfig(st model.AppState, p *UCIPolicy) string {
 				b.WriteString("    " + expr + "\n")
 			} else {
 				b.WriteString("    # [Disabled] " + expr + "\n")
+			}
+		}
+		if bypass && !legacyOrder {
+			var buckets [3][]model.RoutingRule
+			for _, rule := range st.Routing.Rules {
+				priority := routingPriority(rule)
+				buckets[priority] = append(buckets[priority], rule)
+			}
+			for priority, rules := range buckets {
+				if priority == 2 {
+					fmt.Fprintln(&b, "    "+ipv6Direct)
+				}
+				for _, rule := range rules {
+					writeRule(rule)
+				}
+			}
+		} else {
+			for _, rule := range st.Routing.Rules {
+				writeRule(rule)
 			}
 		}
 		fb := sanitizeDSLToken(st.Routing.Fallback)

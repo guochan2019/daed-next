@@ -1703,3 +1703,38 @@ kbd {
 .source-control select { min-width:9em; }
 .nd-tools { margin-left:auto; }
 .manual-chips { max-height:220px; overflow-y:auto; }
+
+#clients-view { min-width: 0; }
+#clients-view .client-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+#clients-view .client-summary .panel { padding: 16px; margin: 0; }
+#clients-view .client-summary strong {
+  display: block;
+  font-size: clamp(17px, 2vw, 24px);
+  font-variant-numeric: tabular-nums;
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+}
+#clients-view .panel-head { flex-wrap: wrap; gap: 10px; }
+#clients-view .panel-head input { flex: 1 1 220px; min-width: 0; max-width: 380px; }
+#clients-view .panel-head select { width: auto; max-width: 100%; }
+#clients-view .data-table { white-space: nowrap; font-variant-numeric: tabular-nums; }
+#clients-view .data-table b { display: block; white-space: normal; overflow-wrap: anywhere; min-width: 120px; max-width: 220px; }
+#clients-view td select { min-width: 112px; }
+#clients-view small { display: block; color: var(--text-sec); margin-top: 4px; }
+#clients-view .client-online { color: var(--success, #059669); }
+#clients-view .client-notice:not(:empty) { padding: 10px 18px; background: var(--bg-subtle); }
+#clients-view .section-sub { margin: 12px 0; }
+@media (max-width: 900px) {
+  #clients-view .client-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  #clients-view .client-summary .panel { padding: 12px; }
+}
+
+.daestudio-root .log-tools { flex-wrap: wrap; gap: 10px; }
+.daestudio-root .log-tools .toolbar { flex: 1 1 420px; min-width: 0; flex-wrap: wrap; }
+.daestudio-root #lg-source, .daestudio-root #lg-kernel { width: auto; }
+.daestudio-root #lg-clear { flex-shrink: 0; }

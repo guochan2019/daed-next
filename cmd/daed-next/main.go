@@ -19,8 +19,8 @@ import (
 )
 
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == "-entry-probe" {
-		if err := prober.RunEntryWorker(os.Stdin, os.Stdout); err != nil {
+	if len(os.Args) == 2 && (os.Args[1] == "-entry-probe" || os.Args[1] == "-entry-probe-batch") {
+		if err := prober.RunEntryWorker(os.Stdin, os.Stdout, os.Args[1] == "-entry-probe-batch"); err != nil {
 			log.Fatal(err)
 		}
 		return

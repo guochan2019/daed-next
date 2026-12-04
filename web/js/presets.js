@@ -299,6 +299,19 @@ const telegramNetworks = [
   "'2001:67c:4e8::/48'", "'2001:b28:f23c::/48'", "'2a0a:f280::/32'",
 ].join(", ");
 
+export function isNetworkExemption(expr) {
+  const compact = expr.replace(/\s+/g, "");
+  return /^(?:pname\(|l4proto\(udp\)&&dport\(123\)|dip\(geoip:private[,)]|domain\(geosite:private[,)])/.test(compact);
+}
+
+export function afterNetworkExemptions(rules) {
+  let pos = 0;
+  rules.forEach((rule, i) => {
+    if (isNetworkExemption(renderRuleExprText(rule))) pos = i + 1;
+  });
+  return pos;
+}
+
 export function insertRoutingPreset(preset, routing, groups, geo) {
   const group = preset.ensureGroup;
   const createGroup = group && !groups.some(g => g.name === group.name);
@@ -356,13 +369,12 @@ export function insertRoutingPreset(preset, routing, groups, geo) {
     const start = lines.findIndex(line => /^\s*routing\s*\{\s*(#.*)?$/.test(line)) + 1;
     const block = additions.map(rule => renderRuleExprText(rule) + " -> " + rule.outbound);
     let pos = start;
-    while (pos < lines.length && /^\s*(?:#|$|pname\(|l4proto\(udp\)\s*&&\s*dport\(123\)|dip\(geoip:private|domain\(geosite:private)/.test(lines[pos])) pos++;
+    while (pos < lines.length && (/^\s*(?:#|$)/.test(lines[pos]) || isNetworkExemption(lines[pos]))) pos++;
     lines.splice(pos, 0, ...block);
     routing.rawDsl = lines.join("\n");
   } else {
     // Keep the built-in network exceptions ahead of presets, and presets ahead of CN catch-alls.
-    let pos = 0;
-    while (pos < 4 && /^default-route-[1-4]$/.test(routing.rules[pos]?.id)) pos++;
+    let pos = afterNetworkExemptions(routing.rules);
     for (const rule of additions) {
       const disabled = routing.rules.findIndex(r => r.enabled === false && key(r) === key(rule));
       if (disabled >= 0) {

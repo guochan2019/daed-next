@@ -54,7 +54,18 @@ type loginBucket struct {
 	total  int
 }
 
+type cachedProbe struct {
+	fingerprint [32]byte
+	result      prober.Result
+}
+
+func probeFingerprint(n model.Node) [32]byte {
+	return sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%s", n.Protocol, n.Address, n.Port, n.URI)))
+}
+
 type Server struct {
+	probes map[string]cachedProbe // guarded by mu; never persisted
+
 	probeMu             sync.Mutex
 	uciPolicy           atomic.Pointer[compiler.UCIPolicy]
 	initErr             error
@@ -364,6 +375,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/v1/auth/update", s.withAuth(s.withChange(s.handleAuthUpdate)))
 	mux.HandleFunc("GET /api/v1/bootstrap", s.withAuth(s.handleBootstrap))
+	mux.HandleFunc("GET /api/v1/clients", s.withAuth(s.handleClients))
 	mux.HandleFunc("GET /api/v1/stats", s.withAuth(s.handleStats))
 	mux.HandleFunc("GET /api/v1/doctor", s.withAuth(s.handleDoctor))
 	mux.HandleFunc("POST /api/v1/core/admin", s.withAuth(s.withChange(s.handleCoreAdmin)))
@@ -783,6 +795,12 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	s.syncTrackedEndpoints()
 	s.mu.RLock()
 	st := s.state.Clone()
+	probeResults := make([]prober.Result, 0, len(s.probes))
+	for _, n := range st.Nodes {
+		if cached, ok := s.probes[n.ID]; ok && cached.fingerprint == probeFingerprint(n) {
+			probeResults = append(probeResults, cached.result)
+		}
+	}
 	s.mu.RUnlock()
 
 	cfg := s.renderConfig(st)
@@ -796,6 +814,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"state":         clientState(st),
 		"revision":      st.Revision,
 		"pendingApply":  pendingApply,
+		"probeResults":  probeResults,
 		"panelVersion":  daemon.PanelVersion,
 		"updateRepo":    daemon.EffectiveUpdateRepo(st.UpdateRepo),
 		"geoDataStatus": s.mgr.InspectGeoData(st.GeoData),
@@ -804,6 +823,12 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"doctor":        daemon.RunSystemDoctor(s.daeBin, s.mockMode),
 		"logs":          s.mgr.Logs(),
 	})
+}
+
+func (s *Server) handleClients(w http.ResponseWriter, r *http.Request) {
+	clients, warning := s.mgr.Clients()
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "clients": clients, "warning": warning})
 }
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
@@ -1522,15 +1547,29 @@ func (s *Server) handleNodesProbe(w http.ResponseWriter, r *http.Request) {
 	if req.TimeoutMs >= 3000 && req.TimeoutMs <= 5000 {
 		timeout = time.Duration(req.TimeoutMs) * time.Millisecond
 	}
-	// Old or custom configurations must opt into the direct worker rule first.
-	active, readErr := os.ReadFile(s.mgr.ConfigPath())
-	if readErr != nil || !strings.Contains(string(active), "\nrouting {\n    "+compiler.ProbeDirectRule+"\n") {
-		soMark = -1
+	if s.mgr.Stats().Running {
+		active, err := os.ReadFile(s.mgr.ConfigPath())
+		if err != nil || !compiler.HasProbeDirectRule(string(active)) {
+			soMark = -1
+		}
 	}
 	results := prober.ProbeNodes(r.Context(), targets, timeout, soMark)
-	s.mu.RLock()
+	if r.Context().Err() != nil {
+		return
+	}
+	s.mu.Lock()
 	revision := s.state.Revision
-	s.mu.RUnlock()
+	cache := make(map[string]cachedProbe, len(s.probes)+len(results))
+	for _, n := range s.state.Nodes {
+		if prior, ok := s.probes[n.ID]; ok && prior.fingerprint == probeFingerprint(n) {
+			cache[n.ID] = prior
+		}
+	}
+	for i, result := range results {
+		cache[result.ID] = cachedProbe{probeFingerprint(targets[i]), result}
+	}
+	s.probes = cache
+	s.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"ok": true, "results": results, "revision": revision})
 }
 

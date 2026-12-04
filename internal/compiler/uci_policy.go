@@ -58,7 +58,14 @@ func (p *UCIPolicy) IPv6Upgrade(st model.AppState, installed string) (string, bo
 	}
 	current := p.Render(st)
 	const routingStart = "\nrouting {\n    "
-	previous := strings.Replace(current, routingStart+ProbeDirectRule+"\n", "\nrouting {\n", 1)
+	if installed == current {
+		return "", false
+	}
+	legacy := p.render(st, true)
+	if installed == legacy {
+		return current, true
+	}
+	previous := strings.Replace(legacy, routingStart+ProbeDirectRule+"\n", "\nrouting {\n", 1)
 	old := strings.Replace(previous, routingStart+ipv6Direct+"\n", routingStart+"dip('::/0') -> direct\n", 1)
 	if installed != previous && installed != old {
 		return "", false
@@ -223,7 +230,9 @@ func ipv4Probe(raw, fallback string) string {
 }
 
 // Render always derives the effective configuration from an untouched panel draft.
-func (p *UCIPolicy) Render(st model.AppState) string {
+func (p *UCIPolicy) Render(st model.AppState) string { return p.render(st, false) }
+
+func (p *UCIPolicy) render(st model.AppState, legacyOrder bool) string {
 	if p == nil {
 		return RenderConfig(st)
 	}
@@ -279,13 +288,15 @@ func (p *UCIPolicy) Render(st model.AppState) string {
 	if !p.Proxy && p.Mode == "ipv4_only" {
 		st.DNS.IpVersionPrefer = 4
 	}
-	return renderConfig(st, p)
+	return renderConfig(st, p, legacyOrder)
 }
 
 // Locate unquoted DSL tokens without rewriting cache options, comments or response routing.
 var dnsToken = regexp.MustCompile(`(?m)#[^\n]*|'[^'\n]*'|"[^"\n]*"|[\w]+|[{}:]`)
 
-func (p *UCIPolicy) dnsDSL(raw string) string {
+var dnsAdReject = regexp.MustCompile(`(?m)^[ \t]*qname\(\s*geosite:\s*category-ads-all\s*\)\s*->\s*reject[ \t]*(?:#[^\n]*)?\r?$`)
+
+func (p *UCIPolicy) dnsDSL(raw string, legacyOrder bool) string {
 	type edit struct {
 		start, end int
 		text       string
@@ -294,7 +305,7 @@ func (p *UCIPolicy) dnsDSL(raw string) string {
 	tokens := dnsToken.FindAllStringIndex(raw, -1)
 	var stack []string
 	last := ""
-	routing, request := -1, -1
+	routing, request, requestEnd := -1, -1, -1
 	for i, pos := range tokens {
 		t := raw[pos[0]:pos[1]]
 		if strings.HasPrefix(t, "#") {
@@ -310,6 +321,9 @@ func (p *UCIPolicy) dnsDSL(raw string) string {
 			}
 			stack = append(stack, last)
 		case "}":
+			if len(stack) == 2 && stack[0] == "routing" && stack[1] == "request" {
+				requestEnd = pos[0]
+			}
 			if len(stack) > 0 {
 				stack = stack[:len(stack)-1]
 			}
@@ -323,7 +337,15 @@ func (p *UCIPolicy) dnsDSL(raw string) string {
 	if !p.Proxy && p.Mode == "cn_direct_block_foreign_aaaa" {
 		switch {
 		case request >= 0:
-			edits = append(edits, edit{request, request, "\n            " + aaaaRule + "\n"})
+			prefix := "\n            "
+			if !legacyOrder && requestEnd > request {
+				if loc := dnsAdReject.FindStringIndex(raw[request:requestEnd]); loc != nil {
+					start, end := request+loc[0], request+loc[1]
+					prefix += strings.TrimSpace(raw[start:end]) + "\n            "
+					edits = append(edits, edit{start, end, ""})
+				}
+			}
+			edits = append(edits, edit{request, request, prefix + aaaaRule + "\n"})
 		case routing >= 0:
 			edits = append(edits, edit{routing, routing, "\n        request {\n            " + aaaaRule + "\n        }\n"})
 		default:

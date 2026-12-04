@@ -1,3 +1,4 @@
+import { renderClients, refreshClients } from "./clients.js";
 import { showClashImport } from "./clash-import.js";
 import { bindCoreAdmin } from "./core-admin.js";
 import { renderNodeCards, expandNodeList } from "./node-cards.js";
@@ -104,6 +105,12 @@ async function loadBootstrap() {
     const data = await apiFetch("/api/v1/bootstrap");
     if (store.state && (store.dirty || store.applying)) return;
     store.state = normalizeState(data.state);
+    const cached = new Map((data.probeResults || []).map(result => [result.id, result]));
+    measurements.clear();
+    for (const node of store.state.nodes) {
+      const result = cached.get(node.id);
+      if (result) measurements.set(node.id, { ...result, uri: node.uri });
+    }
     store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.5";
     store.updateRepo = data.updateRepo ?? store.state?.updateRepo ?? "";
     store.geoDataStatus = data.geoDataStatus || store.geoDataStatus;
@@ -153,6 +160,7 @@ function startTelemetryLoop() {
   statsTimer = setInterval(async () => {
     if (!store.state || statsPending || document.hidden || store.applying) return;
     statsPending = true;
+    if (store.activeTab === "clients") refreshClients();
     try {
       const showLogs = store.activeTab === "system" && store.systemSubTab === "logs";
       const data = await apiFetch("/api/v1/stats?logs=" + (showLogs ? "1" : "0"));
@@ -535,6 +543,9 @@ function renderPage() {
   switch (store.activeTab) {
     case "overview":
       renderOverview(root);
+      break;
+    case "clients":
+      renderClients(root, checkDirtyState);
       break;
     case "proxies":
       renderProxiesAndSubs(root);
@@ -1064,7 +1075,7 @@ function measurement(node) {
 function probeBadge(node) {
   const r = measurement(node);
   if (!r) return latencyTagHTML(-1);
-  const method = {http:"代理 HTTP",tls:"入口 TLS",tcp:"入口 TCP",quic:"入口 QUIC",udp:"入口 UDP"}[r.method] || "探测";
+  const method = {http:"代理 HTTP",tls:"入口 TLS","tls-alert":"入口 TLS（远端拒绝握手）",tcp:"入口 TCP",quic:"入口 QUIC",udp:"入口 UDP"}[r.method] || "探测";
   const label = r.status === "suspect" ? "异常/疑似拦截" : r.status === "unsupported" ? "不支持" :
     r.alive ? (r.latencyMs === 0 ? "<1 ms" : r.latencyMs+" ms") : "失败";
   return `<span class="tag mono ${r.alive ? "tag-ok" : "tag-err"}" title="${escapeHTML(r.error || method)}">${method} · ${escapeHTML(label)}</span>`;
@@ -2151,7 +2162,24 @@ function renderRules(root) {
     setTimeout(() => document.getElementById("geodata-panel")?.scrollIntoView({ behavior: "smooth", block: "center" }), 60);
   });
   root.querySelectorAll("[data-r-tog]").forEach((c) => {
-    c.addEventListener("change", () => { rt.rules[Number(c.dataset.rTog)].enabled = c.checked; checkDirtyState(); renderRules(root); });
+    c.addEventListener("change", () => {
+      const rule = rt.rules[Number(c.dataset.rTog)];
+      rule.enabled = c.checked;
+      if (rule.outbound === "block" && renderRuleExprText(rule).replace(/\s/g, "") === "domain(geosite:category-ads-all)") {
+        const dns = store.state.dns;
+        const expr = "qname(geosite:category-ads-all)";
+        const rules = dns.requestRules ||= [];
+        const ads = rules.filter(r => r.expr?.replace(/\s/g, "") === expr && r.target === "reject");
+        if (!ads.length && c.checked) {
+          rules.unshift({ id: "dns-ads-" + Date.now(), enabled: true, expr, target: "reject", comment: "广告与追踪域名拦截" });
+        }
+        for (const ad of ads) ad.enabled = c.checked;
+        toast(dns.mode === "dsl" ? "已同步 DNS 表单，当前 DNS 使用 DSL，请手动核对广告规则并保存应用" :
+          "已联动 DNS 广告拦截，请点击「保存并应用」");
+      }
+      checkDirtyState();
+      renderRules(root);
+    });
   });
   root.querySelectorAll("[data-r-ob]").forEach((s) => {
     s.addEventListener("change", () => { rt.rules[Number(s.dataset.rOb)].outbound = s.value; checkDirtyState(); });
@@ -3625,7 +3653,7 @@ function renderSysLogs(container) {
     </div>
 
     <div class="panel">
-      <div class="panel-head">
+      <div class="panel-head log-tools">
         <div class="toolbar">
           <span class="panel-title">运行日志</span>
           <label>内核日志级别 <select class="select select-sm" id="lg-kernel">${["error","warn","info","debug"].map(v=>`<option ${store.state.global.logLevel===v?"selected":""}>${v}</option>`).join("")}</select></label>

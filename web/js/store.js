@@ -33,6 +33,10 @@ export const store = {
   doctor: null,
   logs: [],
 
+  clients: [],
+  clientsLoaded: false,
+  clientWarning: "",
+  clientFilter: { keyword: "", sort: "downloadBps" },
   nodeFilter: {
     keyword: "",
     region: "ALL",

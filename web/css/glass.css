@@ -350,3 +350,11 @@
     --modal-glass: var(--solid);
   }
 }
+
+.daestudio-root[data-glass="on"] #clients-view .client-summary .panel {
+  background: var(--card-glass);
+  border-color: var(--edge);
+  box-shadow: inset 0 1px 1px var(--shine);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
