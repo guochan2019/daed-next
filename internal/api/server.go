@@ -829,12 +829,13 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleClients(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	level := s.state.Global.LogLevel
+	lan := append([]string(nil), s.state.Global.LanInterfaces...)
 	var aliases map[string]string
 	if level == "info" || level == "debug" || level == "trace" {
 		aliases = compiler.NodeAliasNames(s.state)
 	}
 	s.mu.RUnlock()
-	clients, warning, telemetry := s.mgr.Clients(level, aliases)
+	clients, warning, telemetry := s.mgr.Clients(level, aliases, lan)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "clients": clients, "warning": warning, "logLevel": level, "routeTelemetry": telemetry})
 }
@@ -1138,6 +1139,58 @@ func (s *Server) handleSaveState(w http.ResponseWriter, r *http.Request) {
 	s.saveCandidate(w, req.State, req.Apply, req.SwitchOutbound)
 }
 
+// Match the whole rendered rule so lists, ranges, negations and compound conditions
+// can never authorize deleting all connections for one of their operands.
+var singleDeviceBlock = regexp.MustCompile(`^(mac|sip)\(\s*('[^']+'|"[^"]+"|[[:xdigit:]./-]+)\s*\)\s*->\s*block$`)
+
+func blockedDevices(routing model.RoutingConfig) map[string]bool {
+	rules := routing.Rules
+	if routing.Mode == "dsl" && strings.TrimSpace(routing.RawDSL) != "" {
+		rules, _ = compiler.ParseRoutingDSL(routing.RawDSL)
+	}
+	keys := map[string]bool{}
+	for _, rule := range rules {
+		if !rule.Enabled || rule.Outbound != "block" {
+			continue
+		}
+		m := singleDeviceBlock.FindStringSubmatch(compiler.RenderRoutingRuleExpr(rule))
+		if m == nil {
+			continue
+		}
+		address := m[2]
+		if address[0] == '\'' || address[0] == '"' {
+			address = address[1 : len(address)-1]
+		}
+		if m[1] == "mac" {
+			if key := canonicalClientKey("mac:" + address); key != "" {
+				keys[key] = true
+			}
+			continue
+		}
+		ip, err := netip.ParseAddr(address)
+		if err != nil {
+			p, e := netip.ParsePrefix(address)
+			if e != nil || p.Bits() != p.Addr().BitLen() {
+				continue
+			}
+			ip = p.Addr()
+		}
+		ip = ip.Unmap()
+		if ip.Zone() == "" && ip.IsGlobalUnicast() && (ip.IsPrivate() || ip.Is6()) {
+			keys["ip:"+ip.String()] = true
+		}
+	}
+	return keys
+}
+
+func newlyBlockedDevices(previous, candidate model.RoutingConfig) map[string]bool {
+	keys := blockedDevices(candidate)
+	for key := range blockedDevices(previous) {
+		delete(keys, key)
+	}
+	return keys
+}
+
 func (s *Server) saveCandidate(w http.ResponseWriter, state model.AppState, apply, switchOutbound bool) bool {
 	s.mu.RLock()
 	previous := s.state.Clone()
@@ -1204,7 +1257,11 @@ func (s *Server) saveCandidate(w http.ResponseWriter, state model.AppState, appl
 			return false
 		}
 	}
-	if err := s.mgr.ApplyConfig(cfg, apply, switchOutbound); err != nil {
+	var blocked map[string]bool
+	if apply {
+		blocked = newlyBlockedDevices(previous.Routing, candidate.Routing)
+	}
+	if err := s.mgr.ApplyConfig(cfg, apply, switchOutbound && len(blocked) == 0); err != nil {
 		if undoUCI != nil {
 			err = errors.Join(err, undoUCI())
 		}
@@ -1240,9 +1297,15 @@ func (s *Server) saveCandidate(w http.ResponseWriter, state model.AppState, appl
 	}
 
 	s.syncTrackedEndpoints()
-	writeJSON(w, http.StatusOK, map[string]any{
+	response := map[string]any{
 		"ok": true, "state": committed, "revision": committed.Revision, "configDae": cfg, "valid": true, "stats": s.mgr.Stats(),
-	})
+	}
+	if len(blocked) != 0 {
+		if notice := s.mgr.DropBlockedClientConns(blocked, candidate.Global.LanInterfaces); notice != "" {
+			response["notice"] = notice
+		}
+	}
+	writeJSON(w, http.StatusOK, response)
 	return true
 }
 

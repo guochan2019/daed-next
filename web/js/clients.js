@@ -28,7 +28,7 @@ function policy(rule) {
 export function setClientPolicy(device, choice, state) {
   const rt = state.routing;
   if (rt.mode === "dsl") return "请先切回分流规则的表格视图，或手动编辑 DSL";
-  if (choice === "block" && !window.confirm("确定禁止该设备联网？保存并应用后，该设备的外网连接将被阻断。")) return false;
+  if (choice === "block" && !window.confirm("确定禁止该设备联网？保存并应用后将阻止该设备联网，并尝试清理它已有的连接。")) return false;
   let outbound = choice;
   if (choice === "proxy") {
     const enabled = state.groups.filter(g => g.enabled && g.name);

@@ -2,11 +2,15 @@ package daemon
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"io"
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -99,13 +103,134 @@ func (d clientTable) arp(r io.Reader) {
 	}
 }
 
+type ipv6Neighbor struct {
+	mac, iface string
+	online     bool
+}
+
 type clientSample struct {
-	at        time.Time
-	devices   clientTable
-	flows     map[flowKey]flowBytes
-	local     map[netip.Addr]bool
-	warning   string
-	telemetry string
+	ipv6Neigh  map[netip.Addr]ipv6Neighbor
+	prefixes   []netip.Prefix
+	owners     map[netip.Addr]netip.Addr
+	primaryMAC map[string]netip.Addr
+	at         time.Time
+	devices    clientTable
+	flows      map[flowKey]flowBytes
+	local      map[netip.Addr]bool
+	warning    string
+	telemetry  string
+}
+
+func lanInterface(name, wan string, configured []string) bool {
+	if name == "" || name == "lo" {
+		return false
+	}
+	if len(configured) != 0 {
+		return slices.Contains(configured, name)
+	}
+	if name == wan || strings.HasPrefix(name, "wan") || strings.HasPrefix(name, "ppp") || strings.HasPrefix(name, "wg") {
+		return false
+	}
+	return strings.HasPrefix(name, "br-lan") || !isVirtualOrBridgeIface(name)
+}
+
+func (s *clientSample) readNeighbors(r io.Reader, wan string, lan []string) {
+	s.ipv6Neigh = make(map[netip.Addr]ipv6Neighbor)
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) < 5 || slices.Contains(fields, "FAILED") || slices.Contains(fields, "INCOMPLETE") {
+			continue
+		}
+		ip, err := netip.ParseAddr(fields[0])
+		if err != nil || !ip.Is6() || ip.Is4In6() || !ip.IsGlobalUnicast() || ip.Zone() != "" || s.local[ip] {
+			continue
+		}
+		dev, addr := slices.Index(fields, "dev"), slices.Index(fields, "lladdr")
+		if dev < 0 || addr < 0 || dev+1 >= len(fields) || addr+1 >= len(fields) || !lanInterface(fields[dev+1], wan, lan) {
+			continue
+		}
+		if mac := clientMAC(fields[addr+1]); mac != "" {
+			s.ipv6Neigh[ip] = ipv6Neighbor{mac, fields[dev+1], !slices.Contains(fields, "STALE")}
+		}
+	}
+}
+
+func (s *clientSample) isLanClientIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() || ip.Zone() != "" || s.local[ip] {
+		return false
+	}
+	if ip.IsPrivate() {
+		return true
+	}
+	if !ip.Is6() {
+		return false
+	}
+	if _, ok := s.ipv6Neigh[ip]; ok {
+		return true
+	}
+	for _, p := range s.prefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// Select one stable row per MAC, preferring a live IPv4 address over a lease.
+func (s *clientSample) indexNeighbors() {
+	byMAC := make(map[string]netip.Addr)
+	for ip, n := range s.ipv6Neigh {
+		d := s.devices.device(ip)
+		d.MAC, d.Interface, d.Online = n.mac, n.iface, n.online
+	}
+	for ip, d := range s.devices {
+		if d.MAC == "" {
+			continue
+		}
+		old, ok := byMAC[d.MAC]
+		if !ok || ip.Is4() && !old.Is4() || ip.Is4() == old.Is4() && (d.Online && !s.devices[old].Online || d.Online == s.devices[old].Online && ip.Less(old)) {
+			byMAC[d.MAC] = ip
+		}
+	}
+	s.primaryMAC = byMAC
+	s.owners = make(map[netip.Addr]netip.Addr)
+	for ip, n := range s.ipv6Neigh {
+		primary := byMAC[n.mac]
+		if primary == ip {
+			continue
+		}
+		s.owners[ip] = primary
+		d := s.devices[primary]
+		d.Online = d.Online || n.online
+		if d.Interface == "" {
+			d.Interface = n.iface
+		}
+		delete(s.devices, ip)
+	}
+}
+
+func (s *clientSample) owner(ip netip.Addr) netip.Addr {
+	if primary, ok := s.owners[ip]; ok {
+		return primary
+	}
+	return ip
+}
+
+// Keep the original tuple as the flow key, even when the client is the responder.
+func (s *clientSample) flowClient(src, dst netip.Addr) (netip.Addr, bool) {
+	if s.local[src] || s.local[dst] || !src.IsGlobalUnicast() || !dst.IsGlobalUnicast() {
+		return netip.Addr{}, false
+	}
+	out, in := s.isLanClientIP(src), s.isLanClientIP(dst)
+	if out == in {
+		return netip.Addr{}, false
+	}
+	if in {
+		return dst, true
+	}
+	return src, false
 }
 
 func clientCounterDelta(current, previous uint64) int64 {
@@ -117,6 +242,8 @@ func clientCounterDelta(current, previous uint64) int64 {
 
 // Keep completed flows in device totals. A reused IP must not inherit another MAC's usage.
 func (s *clientSample) scan(r io.Reader, prev clientSample) {
+	s.indexNeighbors()
+	offloaded := false
 	s.flows = make(map[flowKey]flowBytes)
 	scanner := bufio.NewScanner(r)
 	counted, seen := false, false
@@ -130,7 +257,7 @@ func (s *clientSample) scan(r io.Reader, prev clientSample) {
 			continue
 		}
 		ip, err := netip.ParseAddr(src)
-		if err != nil || !ip.IsPrivate() || s.local[ip.Unmap()] {
+		if err != nil {
 			continue
 		}
 		dst, rest, ok := extractKVValue(rest, "dst=")
@@ -138,7 +265,9 @@ func (s *clientSample) scan(r io.Reader, prev clientSample) {
 			continue
 		}
 		target, err := netip.ParseAddr(dst)
-		if err != nil || s.local[target.Unmap()] {
+		ip, target = ip.Unmap(), target.Unmap()
+		client, inbound := s.flowClient(ip, target)
+		if err != nil || !client.IsValid() {
 			continue
 		}
 		proto := uint8(6)
@@ -160,13 +289,16 @@ func (s *clientSample) scan(r io.Reader, prev clientSample) {
 		if !ok1 || !ok2 {
 			continue
 		}
+		if strings.Contains(line, "[OFFLOAD]") || strings.Contains(line, "[HW_OFFLOAD]") {
+			offloaded = true
+		}
 		key := flowKey{proto, ip, target, sp, dp}
 		if _, duplicate := s.flows[key]; duplicate {
 			continue
 		}
 		s.flows[key] = prev.flows[key]
 		seen = true
-		dev := s.devices.device(ip)
+		dev := s.devices.device(s.owner(client))
 		if proto == 6 && strings.Contains(line, "ESTABLISHED") || proto == 17 && !strings.Contains(line, "[UNREPLIED]") {
 			dev.ActiveConns++
 			dev.Online = true
@@ -184,10 +316,13 @@ func (s *clientSample) scan(r io.Reader, prev clientSample) {
 		if !ok1 || !ok2 {
 			continue
 		}
+		if inbound {
+			tx, rx = rx, tx
+		}
 		counted = true
 		s.flows[key] = flowBytes{tx, rx}
 		old := prev.flows[key]
-		if last := prev.devices[ip]; last != nil && last.MAC != "" && dev.MAC != "" && last.MAC != dev.MAC {
+		if last := prev.devices[prev.owner(client)]; last != nil && last.MAC != "" && dev.MAC != "" && last.MAC != dev.MAC {
 			old = flowBytes{}
 		}
 		dev.TotalUpload += clientCounterDelta(tx, old.tx)
@@ -195,17 +330,21 @@ func (s *clientSample) scan(r io.Reader, prev clientSample) {
 	}
 	if lines == maxLines || scanner.Err() != nil {
 		for key, old := range prev.flows {
-			if _, seen := s.flows[key]; !seen && !s.local[key.origSrc.Unmap()] && !s.local[key.origDst.Unmap()] {
+			client, _ := s.flowClient(key.origSrc, key.origDst)
+			if _, seen := s.flows[key]; !seen && client.IsValid() {
 				s.flows[key] = old
-				s.devices.device(key.origSrc)
+				s.devices.device(s.owner(client))
 			}
 		}
 		s.warning = "连接表达到 65536 行采样上限，部分连接未统计"
 	}
 	if scanner.Err() != nil {
 		s.warning = "连接表读取中断，统计可能不完整"
-	} else if seen && !counted {
+	} else if seen && !counted && s.warning == "" {
 		s.warning = "连接表没有字节计数，流量和速率暂不可用"
+	}
+	if offloaded {
+		s.warning = strings.TrimSpace(s.warning + " 检测到部分连接处于防火墙流量分载 ([OFFLOAD])，终端速率可能低于 WAN 实际速率；如需完整统计与 eBPF 分流，请在 OpenWrt 防火墙关闭软件/硬件加速")
 	}
 	elapsed := s.at.Sub(prev.at).Seconds()
 	for ip, dev := range s.devices {
@@ -217,9 +356,20 @@ func (s *clientSample) scan(r io.Reader, prev clientSample) {
 			dev.UploadBps = int64(float64(dev.TotalUpload) / elapsed)
 			dev.DownloadBps = int64(float64(dev.TotalDownload) / elapsed)
 		}
-		if last != nil {
-			dev.TotalUpload += last.TotalUpload
-			dev.TotalDownload += last.TotalDownload
+	}
+	s.carryTotals(prev)
+}
+
+func (s *clientSample) carryTotals(prev clientSample) {
+	// A merged row can have many addresses. Transfer each previous total exactly once.
+	for ip, last := range prev.devices {
+		d := s.devices[s.owner(ip)]
+		if primary, ok := s.primaryMAC[last.MAC]; ok && (d == nil || d.MAC != last.MAC) {
+			d = s.devices[primary]
+		}
+		if d != nil && (last.MAC == "" || d.MAC == "" || d.MAC == last.MAC) {
+			d.TotalUpload += last.TotalUpload
+			d.TotalDownload += last.TotalDownload
 		}
 	}
 }
@@ -232,12 +382,35 @@ type clientTracker struct {
 	cachedAt time.Time
 }
 
-func sampleClients(prev clientSample) clientSample {
+func clientInventory(lan []string) (clientSample, error) {
 	s := clientSample{at: time.Now(), devices: make(clientTable), local: make(map[netip.Addr]bool)}
-	addrs, addrErr := net.InterfaceAddrs()
-	for _, a := range addrs {
-		if prefix, err := netip.ParsePrefix(a.String()); err == nil {
-			s.local[prefix.Addr().Unmap()] = true
+	wan := detectDefaultRouteIface()
+	interfaces, addrErr := net.Interfaces()
+	for _, iface := range interfaces {
+		addrs, err := iface.Addrs()
+		if err != nil {
+			addrErr = err
+			continue
+		}
+		for _, a := range addrs {
+			prefix, err := netip.ParsePrefix(a.String())
+			if err != nil {
+				continue
+			}
+			ip := prefix.Addr().Unmap()
+			s.local[ip] = true
+			if ip.Is6() && ip.IsGlobalUnicast() && prefix.Bits() > 0 && lanInterface(iface.Name, wan, lan) {
+				s.prefixes = append(s.prefixes, prefix.Masked())
+			}
+		}
+	}
+	if path, err := exec.LookPath("ip"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, path, "-6", "neigh", "show")
+		cmd.WaitDelay = 100 * time.Millisecond
+		if data, err := cmd.Output(); err == nil {
+			s.readNeighbors(bytes.NewReader(data), wan, lan)
 		}
 	}
 	for _, path := range []string{"/tmp/dhcp.leases", "/var/lib/misc/dnsmasq.leases"} {
@@ -254,17 +427,24 @@ func sampleClients(prev clientSample) clientSample {
 	for ip := range s.local {
 		delete(s.devices, ip)
 	}
+	for ip, d := range s.devices {
+		if d.Interface != "" && !lanInterface(d.Interface, wan, lan) {
+			delete(s.devices, ip)
+		}
+	}
+	return s, addrErr
+}
+
+func sampleClients(prev clientSample, lan []string) clientSample {
+	s, addrErr := clientInventory(lan)
 	if f, err := os.Open("/proc/net/nf_conntrack"); err == nil {
 		s.scan(f, prev)
 		f.Close()
 	} else {
 		s.warning = "无法读取 nf_conntrack，仅显示 DHCP 和 ARP 设备信息"
 		s.flows = prev.flows
-		for ip, d := range s.devices {
-			if old := prev.devices[ip]; old != nil && old.MAC == d.MAC {
-				d.TotalUpload, d.TotalDownload = old.TotalUpload, old.TotalDownload
-			}
-		}
+		s.indexNeighbors()
+		s.carryTotals(prev)
 	}
 	if addrErr != nil {
 		s.warning = strings.TrimSpace(s.warning + " 无法读取本机地址，统计可能包含路由器流量")
@@ -273,7 +453,7 @@ func sampleClients(prev clientSample) clientSample {
 }
 
 // Clients shares one immutable snapshot across simultaneous dashboard requests.
-func (m *Manager) Clients(level string, aliases map[string]string) ([]ClientDevice, string, string) {
+func (m *Manager) Clients(level string, aliases map[string]string, lan []string) ([]ClientDevice, string, string) {
 	enabled := level == "info" || level == "debug" || level == "trace"
 	if m.mockMode || runtime.GOOS != "linux" {
 		devices := []ClientDevice{
@@ -293,7 +473,7 @@ func (m *Manager) Clients(level string, aliases map[string]string) ([]ClientDevi
 	}
 	m.traffic.ensureConntrackAcct()
 	list, warning, status := m.clients.snapshot(func(prev clientSample) clientSample {
-		sample := sampleClients(prev)
+		sample := sampleClients(prev, lan)
 		sample.telemetry = "log_level_too_low"
 		if enabled {
 			sample.telemetry = "no_log"

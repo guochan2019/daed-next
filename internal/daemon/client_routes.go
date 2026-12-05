@@ -209,7 +209,7 @@ func (s *clientSample) readRoutes(path string) string {
 		if c.Outbound == "" {
 			continue
 		}
-		d := s.devices[ip]
+		d := s.devices[s.owner(ip)]
 		if d == nil && mac != "" {
 			d = byMAC[clientMAC(mac)]
 		}

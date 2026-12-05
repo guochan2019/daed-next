@@ -307,7 +307,7 @@ async function saveState(applyReload = true, candidate = store.state, outbound =
     if (res.configDae) store.configDae = res.configDae;
     if (res.stats) store.stats = res.stats;
     saveBaseline();
-    const message = outbound ? "已切换到「" + outbound + "」" : applyReload ? "配置已应用" : "配置已保存";
+    const message = res.notice || (outbound ? "已切换到「" + outbound + "」" : applyReload ? "配置已应用" : "配置已保存");
     setApplyStatus(message, "success");
     toast(message, "success");
     syncHeader();

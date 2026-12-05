@@ -140,3 +140,30 @@ func TestClientMetaUpdates(t *testing.T) {
 		t.Fatal("metadata update touched dae configuration or manager logs")
 	}
 }
+
+func TestNewlyBlockedDevices(t *testing.T) {
+	rule := func(expr string, enabled bool) model.RoutingRule {
+		return model.RoutingRule{Enabled: enabled, RawExpr: expr, Outbound: "block"}
+	}
+	prev := model.RoutingConfig{Rules: []model.RoutingRule{rule("sip('192.168.1.4')", true), rule("mac('02:aa:bb:cc:dd:ee')", false)}}
+	next := model.RoutingConfig{Rules: []model.RoutingRule{
+		rule("sip(192.168.1.4/32)", true), rule("mac('02:AA:BB:CC:DD:EE')", true),
+		rule("sip('2409::3')", true), rule("sip('2409::3/128')", true), rule("sip(192.168.1.0/24)", true),
+		rule("sip(192.168.1.5,192.168.1.6)", true), rule("sip(192.168.1.7) && dport(443)", true),
+		rule("!sip(192.168.1.8)", true), rule("sip(192.168.1.11)", false), rule("mac('ff:ff:ff:ff:ff:ff')", true),
+		{Enabled: true, Outbound: "direct", RawExpr: "sip(192.168.1.22)"},
+		{Enabled: true, Outbound: "block", Conditions: []model.RoutingCondition{{Field: "sip", Value: "'10.0.0.4'"}}},
+	}}
+	want := map[string]bool{"mac:02:aa:bb:cc:dd:ee": true, "ip:2409::3": true, "ip:10.0.0.4": true}
+	if got := newlyBlockedDevices(prev, next); !maps.Equal(got, want) {
+		t.Fatalf("diff %v", got)
+	}
+	if got := newlyBlockedDevices(next, next); len(got) != 0 {
+		t.Fatalf("repeat %v", got)
+	}
+	next.Mode = "dsl"
+	next.RawDSL = "sip('10.0.0.22') -> block\nfallback: direct"
+	if got := newlyBlockedDevices(prev, next); !maps.Equal(got, map[string]bool{"ip:10.0.0.22": true}) {
+		t.Fatalf("DSL diff %v", got)
+	}
+}
