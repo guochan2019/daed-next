@@ -1839,3 +1839,11 @@ kbd {
 .daestudio-root .health-notice .chips { margin-top: 8px; }
 .daestudio-root .health-presets .chip-btn { font-size: 12px; padding: 5px 9px; }
 .daestudio-root #health-short { font-weight: 600; }
+
+.daestudio-root .rs-panel .panel-head,
+.daestudio-root .rs-panel .toolbar { flex-wrap: wrap; }
+.daestudio-root .rs-panel h2 { margin: 0; font-size: 1rem; }
+.daestudio-root .rs-row { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; padding: .75rem 0; border-bottom: 1px solid var(--border); }
+.daestudio-root .rs-info { flex: 1 1 18rem; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.daestudio-root .rs-info small, .daestudio-root .rs-url { display: block; }
+.daestudio-root .rs-url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

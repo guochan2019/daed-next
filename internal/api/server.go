@@ -66,6 +66,8 @@ func probeFingerprint(n model.Node) [32]byte {
 type Server struct {
 	probes map[string]cachedProbe // guarded by mu; never persisted
 
+	ruleFetch           ruleSetFetcher
+	ruleRetryAfter      map[string]time.Time // guarded by changeMu, automatic retries only
 	probeMu             sync.Mutex
 	uciPolicy           atomic.Pointer[compiler.UCIPolicy]
 	initErr             error
@@ -102,6 +104,7 @@ func NewServer(statePath, daeBin string, mockMode bool, mgr *daemon.Manager, web
 		}
 		s.uciPolicy.Store(p)
 	}
+	s.mgr.SetPreviewAssetDir(filepath.Join(filepath.Dir(statePath), "assets"))
 	s.initErr = s.loadOrInitState()
 	if p := s.uciPolicy.Load(); p != nil && s.initErr == nil {
 		s.state.IPv6Mode, s.state.IPv6Proxy = p.Mode, p.Proxy
@@ -117,6 +120,7 @@ func NewServer(statePath, daeBin string, mockMode bool, mgr *daemon.Manager, web
 		s.syncTrackedEndpoints()
 		go s.runSubscriptionScheduler()
 		go s.runGeoDataScheduler()
+		go s.runRuleSetScheduler()
 	}
 	return s
 }
@@ -388,6 +392,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/panel/update", s.withAuth(s.handlePanelCheck))
 	mux.HandleFunc("POST /api/v1/panel/repo", s.withAuth(s.withChange(s.handlePanelRepoSave)))
 	mux.HandleFunc("POST /api/v1/panel/update", s.withAuth(s.withChange(s.handlePanelInstall)))
+	s.registerRuleSets(mux)
 	mux.HandleFunc("GET /api/v1/geodata", s.withAuth(s.handleGeoDataStatus))
 	mux.HandleFunc("POST /api/v1/geodata/config", s.withAuth(s.withChange(s.handleGeoDataSaveConfig)))
 	mux.HandleFunc("POST /api/v1/geodata/update", s.withAuth(s.handleGeoDataUpdate))
@@ -1230,6 +1235,7 @@ func (s *Server) saveCandidate(w http.ResponseWriter, state model.AppState, appl
 	candidate.Auth = previous.Auth
 	candidate.UpdateRepo = previous.UpdateRepo
 	candidate.GeoData = previous.GeoData
+	candidate.RuleSets = previous.RuleSets
 	candidate.Snapshots = mergeSnapshotPayloads(candidate.Snapshots, previous.Snapshots)
 	if len(candidate.Snapshots) > 20 {
 		candidate.Snapshots = candidate.Snapshots[:20]
@@ -1275,6 +1281,7 @@ func (s *Server) saveCandidate(w http.ResponseWriter, state model.AppState, appl
 	candidate.Auth = livePrev.Auth
 	candidate.UpdateRepo = livePrev.UpdateRepo
 	candidate.GeoData = livePrev.GeoData
+	candidate.RuleSets = livePrev.RuleSets
 	s.state = candidate
 	err = s.persistStateUnlocked()
 	if err != nil {
@@ -1671,6 +1678,7 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	newState.Auth = previous.Auth
 	newState.UpdateRepo = previous.UpdateRepo
 	newState.GeoData = previous.GeoData
+	newState.RuleSets = previous.RuleSets
 	newState.Snapshots = previous.Snapshots
 	if err := s.validateOutbounds(newState); err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
@@ -1694,6 +1702,7 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	newState.Auth = livePrev.Auth
 	newState.UpdateRepo = livePrev.UpdateRepo
 	newState.GeoData = livePrev.GeoData
+	newState.RuleSets = livePrev.RuleSets
 	newState.Snapshots = livePrev.Snapshots
 	if strings.TrimSpace(newState.Version) == "" {
 		newState.Version = defaultString(livePrev.Version, "2.0.0")
@@ -1829,6 +1838,7 @@ func (s *Server) handleRestoreSnapshot(w http.ResponseWriter, r *http.Request) {
 		restored.Auth = previous.Auth
 		restored.UpdateRepo = previous.UpdateRepo
 		restored.GeoData = previous.GeoData
+		restored.RuleSets = previous.RuleSets
 		restored.Snapshots = previous.Snapshots
 	} else {
 		var err error
@@ -1840,6 +1850,7 @@ func (s *Server) handleRestoreSnapshot(w http.ResponseWriter, r *http.Request) {
 		restored.Auth = previous.Auth
 		restored.UpdateRepo = previous.UpdateRepo
 		restored.GeoData = previous.GeoData
+		restored.RuleSets = previous.RuleSets
 		restored.Snapshots = previous.Snapshots
 	}
 
@@ -1864,6 +1875,7 @@ func (s *Server) handleRestoreSnapshot(w http.ResponseWriter, r *http.Request) {
 	restored.Auth = livePrev.Auth
 	restored.UpdateRepo = livePrev.UpdateRepo
 	restored.GeoData = livePrev.GeoData
+	restored.RuleSets = livePrev.RuleSets
 	restored.Snapshots = livePrev.Snapshots
 	if strings.TrimSpace(restored.Version) == "" {
 		restored.Version = defaultString(livePrev.Version, "2.0.0")
@@ -2139,6 +2151,7 @@ func (s *Server) refreshSingleSubBackground(sub model.Subscription) bool {
 	candidate.Auth = previous.Auth
 	candidate.UpdateRepo = previous.UpdateRepo
 	candidate.GeoData = previous.GeoData
+	candidate.RuleSets = previous.RuleSets
 	candidate.Snapshots = previous.Snapshots
 	if strings.TrimSpace(candidate.Version) == "" {
 		candidate.Version = defaultString(previous.Version, "2.0.0")

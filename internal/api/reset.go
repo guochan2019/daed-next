@@ -35,6 +35,7 @@ func resetDefaults(previous model.AppState) model.AppState {
 	next.Auth = previous.Auth
 	next.UpdateRepo = previous.UpdateRepo
 	next.GeoData = previous.GeoData
+	next.RuleSets = previous.RuleSets
 	next.Global.WanInterface = previous.Global.WanInterface
 	next.Global.LanInterfaces = append([]string(nil), previous.Global.LanInterfaces...)
 	next.Subscriptions = []model.Subscription{}

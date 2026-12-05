@@ -5,6 +5,23 @@ import (
 	"time"
 )
 
+type RuleSet struct {
+	ID              string `json:"id"`
+	Tag             string `json:"tag"`
+	Name            string `json:"name"`
+	URL             string `json:"url"`
+	Format          string `json:"format"`
+	Enabled         bool   `json:"enabled"`
+	AutoUpdateHours int    `json:"autoUpdateHours"`
+	DomainCount     int    `json:"domainCount"`
+	IPCount         int    `json:"ipCount"`
+	SkippedCount    int    `json:"skippedCount,omitempty"`
+	LastUpdatedAt   string `json:"lastUpdatedAt,omitempty"`
+	LastStatus      string `json:"lastStatus,omitempty"`
+	LastMessage     string `json:"lastMessage,omitempty"`
+	CacheKey        string `json:"cacheKey,omitempty"`
+}
+
 type ClientMeta struct {
 	Alias  string `json:"alias,omitempty"`
 	Hidden bool   `json:"hidden,omitempty"`
@@ -29,6 +46,7 @@ type AppState struct {
 	Routing            RoutingConfig  `json:"routing"`
 	Snapshots          []Snapshot     `json:"snapshots"`
 
+	RuleSets   []RuleSet             `json:"ruleSets,omitempty"`
 	ClientMeta map[string]ClientMeta `json:"clientMeta,omitempty"`
 }
 
@@ -215,6 +233,7 @@ type Snapshot struct {
 // Clone returns a deep copy of AppState so concurrent readers and writers never share slice backing arrays.
 func (st AppState) Clone() AppState {
 	cp := st
+	cp.RuleSets = append([]RuleSet(nil), st.RuleSets...)
 	cp.ClientMeta = maps.Clone(st.ClientMeta)
 	cp.Global.LanInterfaces = append([]string(nil), st.Global.LanInterfaces...)
 	cp.Subscriptions = append([]Subscription(nil), st.Subscriptions...)

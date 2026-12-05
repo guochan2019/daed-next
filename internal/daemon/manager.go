@@ -51,19 +51,20 @@ type RuntimeStats struct {
 
 // Manager supervises the dae kernel process (integrating natively with OpenWrt procd /etc/init.d/dae or systemd).
 type Manager struct {
-	clients        clientTracker
-	mu             sync.Mutex
-	daeBin         string
-	configPath     string
-	mockMode       bool
-	running        bool
-	pid            int
-	startedAt      time.Time
-	lastReloadedAt string
-	cmd            *exec.Cmd
-	logs           []LogEntry
-	maxLogs        int
-	logMinOffset   int64
+	previewAssetDir string
+	clients         clientTracker
+	mu              sync.Mutex
+	daeBin          string
+	configPath      string
+	mockMode        bool
+	running         bool
+	pid             int
+	startedAt       time.Time
+	lastReloadedAt  string
+	cmd             *exec.Cmd
+	logs            []LogEntry
+	maxLogs         int
+	logMinOffset    int64
 
 	lastNetSample   time.Time
 	lastRxBytes     int64

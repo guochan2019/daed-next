@@ -355,7 +355,7 @@ func IsGeoUpdateDue(cfg model.GeoDataConfig, lastSlotKey string, now time.Time) 
 
 func isDisallowedGeoAddr(addr netip.Addr) bool {
 	addr = addr.Unmap()
-	return !addr.IsValid() ||
+	return !addr.IsGlobalUnicast() || isReservedRuleAddr(addr) ||
 		addr.IsLoopback() ||
 		addr.IsPrivate() ||
 		addr.IsLinkLocalUnicast() ||
@@ -560,7 +560,10 @@ func fileSHA256Hex(path string) (string, int64, error) {
 // GeoDataDir resolves the active directory holding geoip.dat and geosite.dat.
 func (m *Manager) GeoDataDir() string {
 	if m.mockMode {
-		return filepath.Join(filepath.Dir(m.configPath), "geodata")
+		if m.previewAssetDir != "" {
+			return m.previewAssetDir
+		}
+		return filepath.Join(filepath.Dir(m.configPath), "assets")
 	}
 	if envDir := strings.TrimSpace(os.Getenv("DAE_LOCATION_ASSET")); envDir != "" && filepath.IsAbs(envDir) {
 		return filepath.Clean(envDir)
@@ -899,18 +902,10 @@ func (m *Manager) UpdateGeoData(ctx context.Context, cfg model.GeoDataConfig, ta
 		return msg, nil
 	}
 
-	// Link/copy untouched sibling .dat into stageDir so `DAE_LOCATION_ASSET=stageDir dae validate` sees both files.
-	for _, sibling := range []string{"geoip.dat", "geosite.dat"} {
-		stagedSibling := filepath.Join(stageDir, sibling)
-		if _, err := os.Stat(stagedSibling); err == nil {
-			continue
-		}
-		existingSibling := filepath.Join(dir, sibling)
-		if _, err := os.Stat(existingSibling); err == nil {
-			if os.Link(existingSibling, stagedSibling) != nil {
-				_ = os.Symlink(existingSibling, stagedSibling)
-			}
-		}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if err := stageAssetSiblings(dir, stageDir); err != nil {
+		return "", err
 	}
 
 	// Preflight compatibility check against current config.dae before touching live files!
@@ -932,9 +927,6 @@ func (m *Manager) UpdateGeoData(ctx context.Context, cfg model.GeoDataConfig, ta
 			}
 		}
 	}
-
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
 
 	type swappedPair struct {
 		dest   string

@@ -9,7 +9,7 @@ export const store = {
   token: (() => { try { return localStorage.getItem("daed_next_token") || ""; } catch { return ""; } })(),
 
   state: null,
-  panelVersion: "v2.0.6",
+  panelVersion: "v2.0.7",
   updateRepo: "",
   geoDataStatus: null,
   geoUpdating: false,
@@ -58,6 +58,7 @@ export const store = {
 const IF_MATCH_ENDPOINTS = new Set([
   "/api/v1/state",
   "/api/v1/clients/meta",
+  "/api/v1/rulesets/save", "/api/v1/rulesets/update", "/api/v1/rulesets/delete",
   "/api/v1/auth/update",
   "/api/v1/core/update",
   "/api/v1/core/admin",

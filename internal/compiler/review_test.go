@@ -60,11 +60,11 @@ func TestRoundTripDoesNotDuplicateSubNodesOrAutoRules(t *testing.T) {
 	}
 	base.Groups = []model.Group{
 		{
-			ID:           "g-1",
-			Name:         "proxy",
-			Enabled:      true,
-			Policy:       "fixed",
-			PinnedNodeID: "nd-1",
+			ID:            "g-1",
+			Name:          "proxy",
+			Enabled:       true,
+			Policy:        "fixed",
+			PinnedNodeID:  "nd-1",
 			PinnedNodeTag: "hk_01",
 		},
 		{
@@ -75,12 +75,12 @@ func TestRoundTripDoesNotDuplicateSubNodesOrAutoRules(t *testing.T) {
 			Mode:    "smart",
 		},
 		{
-			ID:      "g-3",
-			Name:    "zeta_group",
-			Enabled: true,
-			Policy:  "fixed",
+			ID:         "g-3",
+			Name:       "zeta_group",
+			Enabled:    true,
+			Policy:     "fixed",
 			FixedIndex: 1,
-			Mode:    "smart",
+			Mode:       "smart",
 		},
 	}
 
@@ -263,5 +263,11 @@ routing {
 	}
 }
 
-
-
+func TestExternalRuleSetRoutingRoundTrip(t *testing.T) {
+	for _, line := range []string{`domain(ext:"daestudio-site.dat:my_ai") -> proxy`, `dip(ext:"daestudio-ip.dat:my_ip") -> direct`} {
+		parsed, _ := ParseRoutingDSL(line)
+		if len(parsed) != 1 || len(parsed[0].Conditions) != 1 || RenderRoutingRuleExpr(parsed[0]) != line {
+			t.Fatalf("did not round trip: %q -> %+v", line, parsed)
+		}
+	}
+}

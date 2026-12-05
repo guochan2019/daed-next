@@ -1,3 +1,4 @@
+import { mountRuleSets } from "./rulesets.js";
 import { renderClients, refreshClients, rememberClientPolicies } from "./clients.js";
 import { showClashImport } from "./clash-import.js";
 import { bindCoreAdmin } from "./core-admin.js";
@@ -52,7 +53,7 @@ let lastServerPool = null;
 
 // Keep array order (routing priority), but ignore object insertion order.
 function configurationSnapshot(state) {
-  const { revision, updatedAt, snapshots, auth, geoData, updateRepo, clientMeta, ...config } = state;
+  const { revision, updatedAt, snapshots, auth, geoData, updateRepo, clientMeta, ruleSets, ...config } = state;
   config.ipv6Mode ||= "cn_direct_block_foreign_aaaa";
   config.ipv6Proxy = Boolean(config.ipv6Proxy);
   const select = (row, keys) => Object.fromEntries(keys.filter(key => key in row).map(key => [key, row[key]]));
@@ -115,7 +116,7 @@ async function loadBootstrap() {
       const result = cached.get(node.id);
       if (result) measurements.set(node.id, { ...result, uri: node.uri });
     }
-    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.6";
+    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.7";
     store.updateRepo = data.updateRepo ?? store.state?.updateRepo ?? "";
     store.geoDataStatus = data.geoDataStatus || store.geoDataStatus;
     store.configDae = data.configDae || "";
@@ -2152,7 +2153,9 @@ function renderRules(root) {
           </div>`
       }
     </div>
+    <section class="panel rs-panel" data-rulesets></section>
   `;
+  mountRuleSets(root.querySelector("[data-rulesets]"), {openModal,closeModal,changed:()=>{checkDirtyState();renderRules(root)}});
 
   root.querySelector("#rt-preset-btn")?.addEventListener("click", () => {
     const id = root.querySelector("#rt-preset-sel").value;
@@ -3610,9 +3613,9 @@ function renderSysLogs(container) {
           <div>
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="panel-title">DaeStudio 面板更新</span>
-              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.6")}</span>
+              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.7")}</span>
             </div>
-            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.6")} · 支持在线检测与 SHA-256 校验升级</div>
+            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.7")} · 支持在线检测与 SHA-256 校验升级</div>
           </div>
           <div class="toolbar">
             <a id="panel-release-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">发行说明</a>
