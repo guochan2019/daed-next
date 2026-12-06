@@ -202,7 +202,7 @@ func (s *Server) loadOrInitState() error {
 		var st model.AppState
 		if json.Unmarshal(b, &st) == nil && st.Version != "" {
 			// Auto-upgrade & normalize any legacy Shadowrocket URIs in existing state.json
-			upgraded := false
+			upgraded := normalizeSubscriptionTags(&st)
 			for i, n := range st.Nodes {
 				if norm, ok := subparser.ParseNodeURI(n.URI, n.SubID, n.SubTag, i+1); ok && norm.URI != n.URI {
 					st.Nodes[i].URI = norm.URI
@@ -1122,6 +1122,84 @@ func (s *Server) handleConfigRender(w http.ResponseWriter, r *http.Request) {
 }
 
 var validSubTag = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+var invalidSubChar = regexp.MustCompile(`[^A-Za-z0-9_]`)
+
+func remapGroupTags(groups []model.Group, replacements map[string][]string) {
+	for i := range groups {
+		f := &groups[i].Filter
+		var tags []string
+		seen := make(map[string]bool)
+		for _, old := range f.SubTags {
+			values, ok := replacements[old]
+			if !ok {
+				values = []string{old}
+			}
+			for _, tag := range values {
+				if !seen[tag] {
+					seen[tag] = true
+					tags = append(tags, tag)
+				}
+			}
+		}
+		f.SubTags = tags
+	}
+}
+
+func normalizeSubscriptionTags(st *model.AppState) bool {
+	// Reserve valid names first so a generated suffix cannot take another source's tag.
+	used := make(map[string]bool)
+	for _, sub := range st.Subscriptions {
+		if validSubTag.MatchString(sub.Tag) {
+			used[sub.Tag] = true
+		}
+	}
+	byID := make(map[string]string)
+	replacements := make(map[string][]string)
+	changed := false
+	for i := range st.Subscriptions {
+		sub := &st.Subscriptions[i]
+		old := sub.Tag
+		if !validSubTag.MatchString(old) || len(replacements[old]) > 0 {
+			base := old
+			if !validSubTag.MatchString(old) {
+				base = strings.Trim(invalidSubChar.ReplaceAllString(old, "_"), "_")
+				if base == "" {
+					base = "sub"
+				}
+			}
+			tag := base
+			for n := 2; used[tag]; n++ {
+				tag = fmt.Sprintf("%s_%d", base, n)
+			}
+			used[tag] = true
+			sub.Tag = tag
+			changed = true
+		}
+		replacements[old] = append(replacements[old], sub.Tag)
+		if sub.ID != "" {
+			byID[sub.ID] = sub.Tag
+		}
+	}
+	if changed {
+		remapGroupTags(st.Groups, replacements)
+	}
+	for i := range st.Nodes {
+		node := &st.Nodes[i]
+		if tag, ok := byID[node.SubID]; ok && node.SubTag != tag {
+			node.SubTag = tag
+			changed = true
+		}
+	}
+	return changed
+}
+
+func subscriptionConflict(sub model.Subscription) string {
+	name := sub.Name
+	if name == "" {
+		name = sub.Tag
+	}
+	return fmt.Sprintf("订阅标识「%s」已被「%s」占用，请修改内部标识 Tag", sub.Tag, name)
+}
 
 func (s *Server) handleSaveState(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -1223,7 +1301,7 @@ func (s *Server) saveCandidate(w http.ResponseWriter, state model.AppState, appl
 	seenTags := map[string]string{}
 	for _, sub := range candidate.Subscriptions {
 		if !validSubTag.MatchString(sub.Tag) && !legacyTags[sub.Tag][sub.ID] {
-			writeJSON(w, 422, map[string]string{"error": "订阅标识无效"})
+			writeJSON(w, 422, map[string]string{"error": "订阅标识仅支持英文、数字与下划线"})
 			return false
 		}
 		if other, ok := seenTags[sub.Tag]; ok && other != sub.ID && !(legacyTags[sub.Tag][other] && legacyTags[sub.Tag][sub.ID]) {
@@ -1404,14 +1482,14 @@ func (s *Server) handleSubParse(w http.ResponseWriter, r *http.Request) {
 		tag = fmt.Sprintf("sub_%d", time.Now().Unix()%10000)
 	}
 	if !validSubTag.MatchString(tag) {
-		writeJSON(w, 422, map[string]string{"error": "订阅标识无效"})
+		writeJSON(w, 422, map[string]string{"error": "订阅标识仅支持英文、数字与下划线"})
 		return
 	}
 	s.mu.RLock()
 	for _, old := range s.state.Subscriptions {
 		if old.ID != req.ID && old.Tag == tag {
 			s.mu.RUnlock()
-			writeJSON(w, 409, map[string]string{"error": "订阅标识已存在"})
+			writeJSON(w, 409, map[string]string{"error": subscriptionConflict(old)})
 			return
 		}
 	}
@@ -1487,7 +1565,7 @@ func (s *Server) handleSubParse(w http.ResponseWriter, r *http.Request) {
 	for _, old := range s.state.Subscriptions {
 		if old.ID != req.ID && old.Tag == tag {
 			s.mu.Unlock()
-			writeJSON(w, 409, map[string]string{"error": "订阅标识已存在"})
+			writeJSON(w, 409, map[string]string{"error": subscriptionConflict(old)})
 			return
 		}
 	}
@@ -1504,6 +1582,18 @@ func (s *Server) handleSubParse(w http.ResponseWriter, r *http.Request) {
 				subObj.ExpireUnix = existing.ExpireUnix
 			}
 			candidate.Subscriptions[i] = subObj
+			if existing.Tag != subObj.Tag {
+				stillUsed := false
+				for _, other := range candidate.Subscriptions {
+					if other.Tag == existing.Tag {
+						stillUsed = true
+						break
+					}
+				}
+				if !stillUsed {
+					remapGroupTags(candidate.Groups, map[string][]string{existing.Tag: {subObj.Tag}})
+				}
+			}
 			found = true
 			break
 		}
@@ -1680,6 +1770,7 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	newState.GeoData = previous.GeoData
 	newState.RuleSets = previous.RuleSets
 	newState.Snapshots = previous.Snapshots
+	normalizeSubscriptionTags(&newState)
 	if err := s.validateOutbounds(newState); err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -1854,6 +1945,7 @@ func (s *Server) handleRestoreSnapshot(w http.ResponseWriter, r *http.Request) {
 		restored.Snapshots = previous.Snapshots
 	}
 
+	normalizeSubscriptionTags(&restored)
 	if err := s.validateOutbounds(restored); err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 		return

@@ -31,6 +31,7 @@ import {
   renderRoutingDSLFromRules,
   countRoutingRules,
   renderDNSDSLFromVisual,
+  defaultSubscriptionTag, subscriptionTagError
 } from "./presets.js";
 import { TrafficChart } from "./charts.js";
 
@@ -116,7 +117,7 @@ async function loadBootstrap() {
       const result = cached.get(node.id);
       if (result) measurements.set(node.id, { ...result, uri: node.uri });
     }
-    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.8";
+    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.9";
     store.updateRepo = data.updateRepo ?? store.state?.updateRepo ?? "";
     store.geoDataStatus = data.geoDataStatus || store.geoDataStatus;
     store.configDae = data.configDae || "";
@@ -249,6 +250,18 @@ function mergePoolRows(before, local, remote) {
   return merged;
 }
 
+function renameSubscriptionTag(state, id, oldTag, tag) {
+  if (oldTag === tag) return;
+  for (const node of state.nodes) {
+    if (node.subId === id) node.subTag = tag;
+  }
+  if (state.subscriptions.some(sub => sub.id !== id && sub.tag === oldTag)) return;
+  for (const group of state.groups) {
+    const tags = group.filter?.subTags;
+    if (tags?.includes(oldTag)) group.filter.subTags = [...new Set(tags.map(t => t === oldTag ? tag : t))];
+  }
+}
+
 function mergePoolFromServerState(serverState, nextConfigDae = "") {
   if (!serverState) return;
   const normalized = normalizeState(serverState);
@@ -258,6 +271,10 @@ function mergePoolFromServerState(serverState, nextConfigDae = "") {
   } else {
     for (const key of ["nodes", "subscriptions"]) {
       store.state[key] = mergePoolRows(lastServerPool[key], store.state[key], normalized[key]);
+    }
+    for (const sub of store.state.subscriptions) {
+      const prior = lastServerPool.subscriptions.find(item => item.id === sub.id);
+      if (prior) renameSubscriptionTag(store.state, sub.id, prior.tag, sub.tag);
     }
     store.state.revision = normalized.revision;
     store.state.updatedAt = normalized.updatedAt;
@@ -1189,7 +1206,7 @@ function renderProxiesAndSubs(root) {
                           <td>
                             <div style="font-weight:500;">${escapeHTML(s.name || s.tag)}</div>
                               ${s.lastError ? `<div class="text-danger" role="status">上次更新失败：${escapeHTML(s.lastError)}</div>` : ""}
-                            <div class="text-muted mono" style="font-size: 14px;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHTML(s.url ? "远程订阅" : "离线导入")}</div>
+                            <div class="text-muted mono" style="font-size: 14px;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Tag: ${escapeHTML(s.tag)} · ${escapeHTML(s.url ? "远程订阅" : "离线导入")}</div>
                           </td>
                           <td><span class="tag mono">${escapeHTML((s.format || "auto").toUpperCase())}</span></td>
                           <td class="mono">${s.nodeCount || 0}</td>
@@ -1370,9 +1387,7 @@ function renderProxiesAndSubs(root) {
 }
 
 function openSubModal(existing) {
-  const used = new Set(store.state.subscriptions.map(item => item.tag));
-  let defaultTag = "sub_main";
-  for (let i = 2; used.has(defaultTag); i++) defaultTag = "sub_" + i;
+  const defaultTag = defaultSubscriptionTag(store.state.subscriptions, lastServerPool?.subscriptions);
   const s = existing || {
     id: "",
     name: "",
@@ -1443,7 +1458,11 @@ function openSubModal(existing) {
             rawContent: box.querySelector("#m-sub-raw").value.trim(),
             persistConverted: s.persistConverted,
           };
-          if (!/^[A-Za-z0-9_]+$/.test(payload.tag) || store.state.subscriptions.some(item => item.id !== s.id && item.tag === payload.tag)) { toast("订阅标识须唯一，且只能包含英文、数字与下划线", "error"); return; }
+          const tagError = subscriptionTagError(payload.tag, s.id, store.state.subscriptions);
+          if (tagError) {
+            toast(tagError, "error");
+            return;
+          }
           if (/^https?:\/\/\S+$/i.test(payload.rawContent)) {
             const u = new URL(payload.rawContent);
             if (u.pathname !== "/" || u.search || (!u.username && !/:\d+(?:[/?#]|$)/.test(payload.rawContent.slice(payload.rawContent.indexOf("://")+3)))) {
@@ -1453,6 +1472,7 @@ function openSubModal(existing) {
             }
           }
           if (existing && !payload.rawContent && !payload.url && !existing.url) {
+            renameSubscriptionTag(store.state, s.id, existing.tag, payload.tag);
             Object.assign(existing, payload);
             checkDirtyState();
             closeModal();
@@ -3613,9 +3633,9 @@ function renderSysLogs(container) {
           <div>
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="panel-title">DaeStudio 面板更新</span>
-              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.8")}</span>
+              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.9")}</span>
             </div>
-            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.8")} · 支持在线检测与 SHA-256 校验升级</div>
+            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.9")} · 支持在线检测与 SHA-256 校验升级</div>
           </div>
           <div class="toolbar">
             <a id="panel-release-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">发行说明</a>

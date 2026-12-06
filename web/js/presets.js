@@ -656,3 +656,16 @@ export function renderDNSDSLFromVisual(dns) {
   lines.push("}");
   return lines.join("\n");
 }
+
+export function defaultSubscriptionTag(subscriptions, saved = []) {
+  const used = new Set([...subscriptions, ...saved].map(item => item.tag));
+  let tag = "sub_main";
+  for (let i = 2; used.has(tag); i++) tag = "sub_" + i;
+  return tag;
+}
+
+export function subscriptionTagError(tag, id, subscriptions) {
+  if (!/^[A-Za-z0-9_]+$/.test(tag)) return "订阅标识仅支持英文、数字与下划线";
+  const dup = subscriptions.find(item => item.id !== id && item.tag === tag);
+  return dup ? `订阅标识「${tag}」已被「${dup.name || dup.tag}」占用，请修改内部标识 Tag` : "";
+}
