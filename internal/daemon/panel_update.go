@@ -25,7 +25,7 @@ import (
 
 // PanelVersion and DefaultUpdateRepo can be overridden at link time via -ldflags "-X ...".
 var (
-	PanelVersion      = "v2.0.7"
+	PanelVersion      = "v2.0.8"
 	DefaultUpdateRepo = "skylink9119/DaeStudio"
 )
 
@@ -586,9 +586,32 @@ func (m *Manager) StagePanelUpdate(ctx context.Context, repo, version string) (f
 		m.appendLog("warn", "无法同步面板安装目录: "+err.Error())
 	}
 
+	refreshOpenWrt := exePath == "/usr/bin/daed-next" && isOpenWrtHost()
+	if refreshOpenWrt {
+		if out, err := runCommand(15*time.Second, exePath, "-install-openwrt-files"); err != nil {
+			m.appendLog("warn", fmt.Sprintf("同步 rpcd / LuCI 文件失败: %v %s", err, strings.TrimSpace(string(out))))
+		}
+		indexCaches, _ := filepath.Glob("/tmp/luci-indexcache*")
+		// Remove the disposable module cache as a unit without following symlinks.
+		for _, path := range append(indexCaches, "/tmp/luci-modulecache") {
+			if err := os.RemoveAll(path); err != nil {
+				m.appendLog("warn", fmt.Sprintf("清理 LuCI 缓存失败: %v", err))
+			}
+		}
+	}
+
 	m.appendLog("info", fmt.Sprintf("面板二进制已升级至 %s，准备平滑重启服务", version))
 
 	return func() error {
+		if refreshOpenWrt {
+			const rpcd = "/etc/init.d/rpcd"
+			if out, err := runCommand(15*time.Second, rpcd, "restart"); err != nil {
+				m.appendLog("warn", fmt.Sprintf("重启 rpcd 失败，尝试 reload: %v %s", err, strings.TrimSpace(string(out))))
+				if out, err := runCommand(15*time.Second, rpcd, "reload"); err != nil {
+					m.appendLog("warn", fmt.Sprintf("重载 rpcd 失败: %v %s", err, strings.TrimSpace(string(out))))
+				}
+			}
+		}
 		err := restart()
 		if err != nil {
 			m.appendLog("error", "面板重启失败，请手动重启服务: "+err.Error())

@@ -54,7 +54,7 @@ if [ "$mode" = purge ]; then
 fi
 if [ "$mode" != core ]; then
     rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
-    [ ! -x /etc/init.d/rpcd ] || /etc/init.d/rpcd reload
+    [ ! -x /etc/init.d/rpcd ] || /etc/init.d/rpcd restart </dev/null >/dev/null 2>&1 || /etc/init.d/rpcd reload </dev/null >/dev/null 2>&1 || true
     rm -f /usr/share/daestudio/uninstall.sh
     rmdir /usr/share/daestudio 2>/dev/null || :
 fi

@@ -116,7 +116,7 @@ async function loadBootstrap() {
       const result = cached.get(node.id);
       if (result) measurements.set(node.id, { ...result, uri: node.uri });
     }
-    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.7";
+    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.8";
     store.updateRepo = data.updateRepo ?? store.state?.updateRepo ?? "";
     store.geoDataStatus = data.geoDataStatus || store.geoDataStatus;
     store.configDae = data.configDae || "";
@@ -3613,9 +3613,9 @@ function renderSysLogs(container) {
           <div>
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="panel-title">DaeStudio 面板更新</span>
-              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.7")}</span>
+              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.8")}</span>
             </div>
-            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.7")} · 支持在线检测与 SHA-256 校验升级</div>
+            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.8")} · 支持在线检测与 SHA-256 校验升级</div>
           </div>
           <div class="toolbar">
             <a id="panel-release-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">发行说明</a>

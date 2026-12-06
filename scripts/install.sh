@@ -213,7 +213,7 @@ DAECFG
     /usr/bin/daed-next -install-openwrt-files
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache/*
-    /etc/init.d/rpcd reload </dev/null >/dev/null 2>&1 || true
+    /etc/init.d/rpcd restart </dev/null >/dev/null 2>&1 || /etc/init.d/rpcd reload </dev/null >/dev/null 2>&1 || true
 
     echo "[3/5] 正在检测 dae 内核与 GeoIP / GeoSite 分流数据库..."
     if [ -x /usr/bin/dae ] && [ -f /usr/share/dae/geoip.dat ] && [ -f /usr/share/dae/geosite.dat ]; then

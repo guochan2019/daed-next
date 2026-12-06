@@ -19,7 +19,7 @@ import time
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIST_DIR = os.path.join(ROOT_DIR, "dist")
-VERSION = os.environ.get("DAED_NEXT_VERSION", "2.0.7")
+VERSION = os.environ.get("DAED_NEXT_VERSION", "2.0.8")
 MTIME = int(time.time())
 
 
@@ -211,7 +211,7 @@ fi
 chmod 0755 /usr/bin/daed-next /etc/init.d/daed-next
 rm -f /tmp/luci-indexcache*
 rm -rf /tmp/luci-modulecache/*
-/etc/init.d/rpcd reload </dev/null >/dev/null 2>&1 || true
+/etc/init.d/rpcd restart </dev/null >/dev/null 2>&1 || /etc/init.d/rpcd reload </dev/null >/dev/null 2>&1 || true
 /etc/init.d/daed-next enable </dev/null >/dev/null 2>&1 || true
 /etc/init.d/daed-next restart </dev/null >/dev/null 2>&1 || true
 exit 0
@@ -228,7 +228,7 @@ exit 0
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 rm -f /tmp/luci-indexcache*
 rm -rf /tmp/luci-modulecache/*
-/etc/init.d/rpcd reload >/dev/null 2>&1 || true
+/etc/init.d/rpcd restart </dev/null >/dev/null 2>&1 || /etc/init.d/rpcd reload </dev/null >/dev/null 2>&1 || true
 exit 0
 """
 

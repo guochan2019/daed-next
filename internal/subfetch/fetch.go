@@ -228,11 +228,15 @@ func Fetch(req Request) (string, Reply, error) {
 	if _, err := os.Stat("/etc/openwrt_release"); os.IsNotExist(err) {
 		return download(ctx, req)
 	}
+	return fetchOpenWrt(ctx, req, jobRoot)
+}
+
+func fetchOpenWrt(ctx context.Context, req Request, root string) (string, Reply, error) {
 	var meta Reply
-	if err := os.MkdirAll(jobRoot, 0700); err != nil {
+	if err := os.MkdirAll(root, 0700); err != nil {
 		return "", meta, err
 	}
-	dir, e := os.MkdirTemp(jobRoot, "sub-")
+	dir, e := os.MkdirTemp(root, "sub-")
 	if e != nil {
 		return "", meta, e
 	}
@@ -247,6 +251,17 @@ func Fetch(req Request) (string, Reply, error) {
 	arg, _ := json.Marshal(map[string]string{"job": filepath.Base(dir)})
 	out, e := exec.CommandContext(ctx, "ubus", "-t", "21", "call", "luci.daestudio", Method, string(arg)).CombinedOutput()
 	if e != nil {
+		if ctx.Err() == nil {
+			// Claim the same marker as RunJob so a late rpcd worker cannot
+			// race the fallback into requesting the subscription twice.
+			f, claimErr := os.OpenFile(filepath.Join(dir, "body"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+			if claimErr == nil {
+				if err := f.Close(); err != nil {
+					return "", meta, err
+				}
+				return download(ctx, req)
+			}
+		}
 		return "", meta, fmt.Errorf("订阅 ubus 调用失败：%w %s", e, Summary(string(out)))
 	}
 	if e = json.Unmarshal(out, &meta); e != nil {
