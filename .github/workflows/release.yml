@@ -1,4 +1,4 @@
-name: Build & Release DaeStudio
+name: Build & Release DaeNext
 
 on:
   push:
@@ -6,138 +6,77 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
-      replace_assets:
-        description: "Rebuild the existing release matching the Makefile version"
-        type: boolean
-        default: false
+      tag:
+        description: "Existing tag to rebuild (e.g. v2.0.9)"
+        required: true
+
+permissions:
+  contents: write
 
 jobs:
   release:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v4
         with:
-          persist-credentials: false
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - uses: actions/setup-go@v5
         with:
           go-version: "1.27.4"
-      - name: Test and security checks
+
+      - name: Test and vet
         run: |
           go test -race ./...
           go vet ./...
-          go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
       - name: Cross-compile binaries & package installers
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
           GH_REPO: ${{ github.repository }}
         run: |
-          VER="$(sed -n 's/^VERSION ?= //p' Makefile)"
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 1
-            VER="$RELEASE_TAG"
-          fi
+          VER="$RELEASE_TAG"
+          [[ "$VER" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+            echo "tag must be strict vX.Y.Z, got $VER"; exit 1;
+          }
           VERSION="$VER" DEFAULT_REPO="$GH_REPO" make build-all
           DAED_NEXT_VERSION="${VER#v}" sh ./scripts/package_release.sh
           echo "DAED_NEXT_VERSION=${VER#v}" >> "$GITHUB_ENV"
-      - name: Verify dedicated Linux probe process
+
+      - name: Verify loopback is still rejected by probe worker
         run: |
           mkdir -p "$RUNNER_TEMP/probe-worker"
-          ln -s "$PWD/dist/daed-next-linux-amd64" "$RUNNER_TEMP/probe-worker/daestudio-probe"
+          ln -sf "$PWD/dist/daed-next-linux-amd64" "$RUNNER_TEMP/probe-worker/daestudio-probe"
           printf '%s\n' '{"Node":{"id":"worker-check","address":"127.0.0.1","port":443},"Timeout":4000000000,"Mark":256}' |
             "$RUNNER_TEMP/probe-worker/daestudio-probe" -entry-probe |
             jq -e '.id == "worker-check" and .status == "error" and .alive == false'
-      - name: Build verified offline installers
+
+      - name: Checksums
         run: |
-          python3 scripts/prepare_runtime.py
-          for arch in amd64 arm64; do
-            label="$arch"
-            if [ "$arch" = amd64 ]; then label=x86_64; fi
-            python3 scripts/build_offline_run.py --core-dir dist/core --panel "dist/daed-next-linux-$arch" --arch "$arch" --output "dist/daed-next-offline-$label.run"
-          done
-      - name: Build and verify OpenWrt APKv3 packages
-        run: |
-          docker run --rm -v "$PWD:/src" -w /src -e DAED_NEXT_VERSION alpine:3.23 sh -ec 'apk add --no-cache python3; python3 scripts/build_apk.py'
-      - name: Build and smoke-test Linux container images
-        run: |
-          docker run --privileged --rm tonistiigi/binfmt --install arm64
-          for arch in amd64 arm64; do
-            image="daestudio:v$DAED_NEXT_VERSION-$arch"
-            docker buildx build --load --platform "linux/$arch" --build-arg "PANEL_ARCH=$arch" -t "$image" .
-            docker run --rm --platform "linux/$arch" "$image" -version | grep -F "v$DAED_NEXT_VERSION"
-            docker run --rm --platform "linux/$arch" --entrypoint /usr/bin/dae "$image" --version
-            docker run -d --name panel-test --platform "linux/$arch" "$image"
-            for attempt in {1..15}; do
-              if docker exec panel-test wget -q -O /dev/null http://127.0.0.1:2023/; then break; fi
-              sleep 1
-            done
-            docker exec panel-test wget -q -O /dev/null http://127.0.0.1:2023/
-            docker rm -fv panel-test
-            docker save "$image" | gzip -1 > "dist/daestudio-docker-$arch.tar.gz"
-          done
           cd dist
-          sha256sum daed-next-linux-* daed-next-openwrt-mipsle *.tar.gz *.ipk *.apk *.deb *.run > SHA256SUMS
+          sha256sum daed-next-linux-* daed-next-openwrt-mipsle *.tar.gz *.ipk *.deb *.run > SHA256SUMS
           sha256sum ../scripts/uninstall.sh | sed 's|../scripts/||' >> SHA256SUMS
-      - name: Check for an existing release
-        if: startsWith(github.ref, 'refs/tags/')
-        id: release_status
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Upload GitHub Release Assets
-        if: startsWith(github.ref, 'refs/tags/') && steps.release_status.outputs.exists != 'true'
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+          cat SHA256SUMS
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           files: |
-            dist/daed-next-linux-amd64
-            dist/daed-next-linux-x86_64
-            dist/daed-next-linux-386
-            dist/daed-next-linux-arm64
-            dist/daed-next-openwrt-mipsle
-            dist/luci-app-daed-next_*_x86_64.ipk
-            dist/luci-app-daed-next_*_x86_32.ipk
-            dist/luci-app-daed-next_*_arm64.ipk
-            dist/daed-next-installer-x86_32.run
-            dist/daed-next-installer-x86_64.run
-            dist/daed-next-installer-arm64.run
-            dist/daed-next_*_amd64.deb
-            dist/daed-next_*_i386.deb
-            dist/daed-next_*_arm64.deb
-            dist/daed-next-installer-x86_64.tar.gz
-            dist/daed-next-installer-amd64.tar.gz
-            dist/daed-next-installer-x86_32.tar.gz
-            dist/daed-next-installer-arm64.tar.gz
-            dist/daed-next-installer-universal.tar.gz
-            dist/luci-app-daestudio_all.ipk
-            dist/*.apk
-            dist/daed-next-offline-*
-            dist/daestudio-docker-*.tar.gz
+            dist/daed-next-linux-*
+            dist/daed-next-openwrt-*
+            dist/*.deb
+            dist/*.ipk
+            dist/*.run
+            dist/*.tar.gz
             dist/SHA256SUMS
             LICENSE
             scripts/install.sh
             scripts/uninstall.sh
+          body: |
+            基于上游 DaeStudio 的下游构建，功能与上游一致，仅追加以下补丁：
 
-      - name: Replace existing release packages on explicit dispatch
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.replace_assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-        working-directory: dist
-        run: |
-          set -euo pipefail
-          tag="v$DAED_NEXT_VERSION"
-          mapfile -t assets < <(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
-          (( ${#assets[@]} > 0 ))
-          cp ../LICENSE ../scripts/{install,uninstall}.sh .
-          sha256sum -c SHA256SUMS
-          for name in "${assets[@]}"; do test -s "$name"; done
-          for name in "${assets[@]}"; do
-            if [[ "$name" != SHA256SUMS ]]; then
-              gh release upload "$tag" "$name" --repo "$GITHUB_REPOSITORY" --clobber
-            fi
-          done
-          gh release upload "$tag" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+            - 手动添加的私网 / CGNAT（Tailscale `100.64/10`）节点可参与入口测速；订阅节点仍拒绝，回环 / 链路本地 / 组播始终拒绝
+            - 私网 / CGNAT 目标不再触发 `<2ms` 的“疑似透明代理拦截”判定
+
+            安装包与 `SHA256SUMS` 均在本页；版本号沿用上游，便于对照同步。

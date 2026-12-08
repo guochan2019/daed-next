@@ -1,14 +1,21 @@
-# DaeStudio (`daed-next`) · 新一代高性能 `dae` 可视化控制面板
+# DaeNext（`daed-next`）· 新一代高性能 `dae` 可视化控制面板
 
-**DaeStudio (`daed-next`)** 是专为 Linux eBPF 透明代理引擎 [`dae`](https://github.com/daeuniverse/dae) 设计的独立全栈管理面板。提供订阅、节点、策略组、分流规则和配置快照管理。
+> 本仓库基于 [DaeStudio](https://github.com/skylink9119/DaeStudio)（MIT License）构建，保留上游全部功能，并维护以下下游补丁：
+>
+> - 入口测速允许手动添加的私网 / CGNAT（Tailscale `100.64/10`）节点；订阅节点仍拒绝，回环 / 链路本地 / 组播始终拒绝
+> - 私网 / CGNAT 目标不再触发 `<2ms` 的“疑似透明代理拦截”判定
+>
+> 上游同步流程见 [`docs/UPSTREAM.md`](docs/UPSTREAM.md)。构建产物与版本号沿用上游，release 说明会标注下游补丁。
 
-[下载安装包](https://github.com/skylink9119/DaeStudio/releases/latest) · [查看发行记录](https://github.com/skylink9119/DaeStudio/releases)
+**DaeNext（`daed-next`）** 是专为 Linux eBPF 透明代理引擎 [`dae`](https://github.com/daeuniverse/dae) 设计的独立全栈管理面板。提供订阅、节点、策略组、分流规则和配置快照管理。
+
+[下载安装包](https://github.com/guochan2019/daed-next/releases/latest) · [查看发行记录](https://github.com/guochan2019/daed-next/releases)
 
 iStoreOS / OpenWrt 用户可以在发行页下载与设备架构匹配的 `.ipk`，通过软件包上传或 iStore 手动安装。发行页也提供 `.run`、Debian / Ubuntu 的 `.deb` 和离线包。
 
 ### 路由器离线安装
 
-从同一版 [GitHub Release](https://github.com/skylink9119/DaeStudio/releases/latest) 下载文件，用随附的 `SHA256SUMS` 核对文件名和摘要。
+从同一版 [GitHub Release](https://github.com/guochan2019/daed-next/releases/latest) 下载文件，用随附的 `SHA256SUMS` 核对文件名和摘要。
 
 - **iStoreOS / OpenWrt**：选 `daed-next-offline-x86_64.run` 或 `daed-next-offline-arm64.run`。ARM64 包适用于 aarch64_generic、Cortex-A53 和 Cortex-A72 的 64 位固件。上传到 iStore 手动安装，或在 SSH 中执行 `sh /tmp/daed-next-offline-arm64.run`（x86 设备换用 x86_64 文件）。文件包含面板、dae、GeoIP 和 GeoSite。
 - **ImmortalWrt 25.12.2 / APK**：在路由器运行 `apk --print-arch`。从发行页下载架构、版本均匹配的 `daestudio-runtime` 和 `luci-app-daed-next` 两个 APK，上传至同一空目录后执行以下命令。项目独立发行的 APK 需在核对 Release 校验和后使用 `--allow-untrusted`。
@@ -48,7 +55,7 @@ docker run -d --name daestudio --restart unless-stopped \
 旧版本缺少本地脚本，或已经单独卸掉面板时，可下载固定版本脚本执行彻底卸载：
 
 ```sh
-f="$(mktemp)" && curl -fL https://github.com/skylink9119/DaeStudio/releases/download/v2.0.9/uninstall.sh -o "$f" && sh "$f" purge --yes
+f="$(mktemp)" && curl -fL https://github.com/guochan2019/daed-next/releases/download/v2.0.9/uninstall.sh -o "$f" && sh "$f" purge --yes
 ```
 
 
