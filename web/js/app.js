@@ -766,6 +766,49 @@ function renderOverview(root) {
     <!-- 4-Site Real Connectivity Bar -->
     <div id="ov-conn-bar" class="conn-bar"></div>
 
+    <!-- Runtime metrics -->
+    <div class="metrics-row">
+      <div class="metric-box">
+        <div class="metric-label">
+          <span>实时吞吐速率</span>
+          <span class="mono text-muted" id="ov-total-bytes">总计 ↓ ${formatBytes(s.totalDownload)} · ↑ ${formatBytes(s.totalUpload)}</span>
+        </div>
+        <div style="display:flex;align-items:baseline;gap:16px;">
+          <div class="metric-val mono" id="ov-down-bps">↓ ${formatSpeed(s.downloadBps)}</div>
+          <div class="text-sec mono" id="ov-up-bps">↑ ${formatSpeed(s.uploadBps)}</div>
+        </div>
+        <div id="ov-chart">${chart.renderSVG()}</div>
+      </div>
+
+      <div class="metric-box">
+        <div class="metric-label">
+          <span>dae 内核引擎</span>
+          <span class="tag ${coreMissing ? "tag-warn" : s.running ? "tag-ok" : "tag-err"}">${coreMissing ? "未安装内核" : s.running ? "运行中" : "未运行"}</span>
+        </div>
+        <div class="metric-val mono" id="ov-uptime">${coreMissing ? "待安装" : s.running ? "已运行 " + formatUptime(s.uptimeSeconds) : "已停止"}</div>
+        <div class="metric-meta mono" id="ov-proc-meta">
+          <span class="meta-chip">PID <strong>${s.pid || "-"}</strong></span>
+          <span class="meta-chip">内存 <strong>${s.memoryMb} MB</strong></span>
+          <span class="meta-chip">连接 <strong>${s.activeConns}</strong></span>
+        </div>
+      </div>
+
+      <div class="metric-box">
+        <div class="metric-label">
+          <span>分流工作模式</span>
+          <span class="mono tag tag-primary">${escapeHTML(st.global.dialMode)}</span>
+        </div>
+        <div class="metric-val">${enabledNodes.length} <span style="font-size: 15px;font-weight:500;color:var(--text-sec);">个可用节点</span></div>
+        <div class="metric-meta">
+          <span class="meta-chip">LAN <strong class="mono">${escapeHTML((st.global.lanInterfaces || []).join(",") || "无")}</strong></span>
+          <span class="meta-chip">WAN <strong class="mono">${escapeHTML(st.global.wanInterface || "auto")}</strong></span>
+          <span class="meta-chip">IPv6 <strong>${st.ipv6Proxy ? "代理" : "直连"}</strong></span>
+          <span class="meta-chip">兜底 <strong class="mono">${escapeHTML(st.routing.fallback)}</strong></span>
+        </div>
+      </div>
+    </div>
+
+
     ${sharedBackendWarning(enabledNodes)}
 
     <!-- Strategy Groups Instant Node Selector -->
@@ -842,47 +885,6 @@ function renderOverview(root) {
       })
       .join("")}
 
-    <!-- Runtime metrics -->
-    <div class="metrics-row">
-      <div class="metric-box">
-        <div class="metric-label">
-          <span>实时吞吐速率</span>
-          <span class="mono text-muted" id="ov-total-bytes">总计 ↓ ${formatBytes(s.totalDownload)} · ↑ ${formatBytes(s.totalUpload)}</span>
-        </div>
-        <div style="display:flex;align-items:baseline;gap:16px;">
-          <div class="metric-val mono" id="ov-down-bps">↓ ${formatSpeed(s.downloadBps)}</div>
-          <div class="text-sec mono" id="ov-up-bps">↑ ${formatSpeed(s.uploadBps)}</div>
-        </div>
-        <div id="ov-chart">${chart.renderSVG()}</div>
-      </div>
-
-      <div class="metric-box">
-        <div class="metric-label">
-          <span>dae 内核引擎</span>
-          <span class="tag ${coreMissing ? "tag-warn" : s.running ? "tag-ok" : "tag-err"}">${coreMissing ? "未安装内核" : s.running ? "运行中" : "未运行"}</span>
-        </div>
-        <div class="metric-val mono" id="ov-uptime">${coreMissing ? "待安装" : s.running ? "已运行 " + formatUptime(s.uptimeSeconds) : "已停止"}</div>
-        <div class="metric-meta mono" id="ov-proc-meta">
-          <span class="meta-chip">PID <strong>${s.pid || "-"}</strong></span>
-          <span class="meta-chip">内存 <strong>${s.memoryMb} MB</strong></span>
-          <span class="meta-chip">连接 <strong>${s.activeConns}</strong></span>
-        </div>
-      </div>
-
-      <div class="metric-box">
-        <div class="metric-label">
-          <span>分流工作模式</span>
-          <span class="mono tag tag-primary">${escapeHTML(st.global.dialMode)}</span>
-        </div>
-        <div class="metric-val">${enabledNodes.length} <span style="font-size: 15px;font-weight:500;color:var(--text-sec);">个可用节点</span></div>
-        <div class="metric-meta">
-          <span class="meta-chip">LAN <strong class="mono">${escapeHTML((st.global.lanInterfaces || []).join(",") || "无")}</strong></span>
-          <span class="meta-chip">WAN <strong class="mono">${escapeHTML(st.global.wanInterface || "auto")}</strong></span>
-          <span class="meta-chip">IPv6 <strong>${st.ipv6Proxy ? "代理" : "直连"}</strong></span>
-          <span class="meta-chip">兜底 <strong class="mono">${escapeHTML(st.routing.fallback)}</strong></span>
-        </div>
-      </div>
-    </div>
   `;
 
   renderConnectivityBarDOM();

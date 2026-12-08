@@ -7,6 +7,16 @@
 - 手动添加的私网 / CGNAT（Tailscale `100.64/10`）节点可参与面板测速；订阅节点仍拒绝，回环 / 链路本地 / 组播始终拒绝
 - 私网 / CGNAT 目标不再触发 `<2ms` 的“疑似透明代理拦截”判定
 
+## 版本说明
+
+版本号按本仓库的发布节奏递增，并与上游版本保持对应关系，避免回退或混淆：
+
+| 本仓库 | 对应上游 | 内容 |
+|---|---|---|
+| `v2.0.10` | `v2.0.9` | 上游全部功能 + 两个入口测速补丁 + 概览页实时吞吐行上移 |
+
+上游发布新版本后，按 [`docs/UPSTREAM.md`](docs/UPSTREAM.md) 同步并递增本仓库版本号；每个 release 说明都会标注对应的上游版本。
+
 ## 安装
 
 推荐使用一键脚本（Debian 12/13）：
@@ -18,7 +28,7 @@ bash <(wget -qO- https://github.com/guochan2019/onekey-daes/releases/latest/down
 也可以从 [Releases](https://github.com/guochan2019/daed-next/releases/latest) 手动下载：
 
 ```bash
-VER=2.0.9
+VER=2.0.10
 curl -fLO "https://github.com/guochan2019/daed-next/releases/download/v${VER}/daed-next_${VER}_amd64.deb"
 curl -fLO "https://github.com/guochan2019/daed-next/releases/download/v${VER}/SHA256SUMS"
 sha256sum -c <(grep "daed-next_${VER}_amd64.deb" SHA256SUMS)
