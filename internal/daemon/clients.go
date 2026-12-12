@@ -442,7 +442,7 @@ func sampleClients(prev clientSample, lan []string) clientSample {
 		s.scan(f, prev)
 		f.Close()
 	} else {
-		s.warning = "无法读取 nf_conntrack，仅显示 DHCP 和 ARP 设备信息"
+		s.warning = "仅显示 DHCP 和 ARP 设备信息"
 		s.flows = prev.flows
 		s.indexNeighbors()
 		// Preserve totals from the previous sample, then add the delta of the
@@ -457,7 +457,7 @@ func sampleClients(prev clientSample, lan []string) clientSample {
 			}
 		}
 		if applyNativeStats(&s, prev.nativeFlows, elapsed) {
-			s.warning = "无法读取 nf_conntrack；代理流量统计来自 dae native API，直连流量仅有路由信息"
+			s.warning = "代理流量统计来自 dae native API，直连流量仅有路由信息"
 		}
 	}
 	if addrErr != nil {
