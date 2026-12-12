@@ -297,7 +297,7 @@ function draw() {
 
   const body = root.querySelector("tbody");
   const focused = body.contains(document.activeElement) && document.activeElement.matches("select");
-  const { route, sort } = clientFilter;
+  const { route } = clientFilter;
   const keyword = clientFilter.keyword.trim().toLowerCase();
   renderHidden(root);
   const options = groupOptions(state.groups);
@@ -323,7 +323,7 @@ function draw() {
     return (route === "all" || route === value || (route === "groups" && value.startsWith("group:"))) &&
       [displayName(d), d.hostname, d.ip, d.mac].some(x => x.toLowerCase().includes(keyword));
   });
-  rows.sort((a, b) => (sort === "ip" ? 0 : b[sort] - a[sort]) || ipSort.compare(a.ip, b.ip));
+  rows.sort((a, b) => ipSort.compare(a.ip, b.ip));
   if (!rows.length && !focused) {
     body.innerHTML = `<tr><td colspan="5">${clients.length ? "没有匹配的设备" : store.clientsLoaded ? "未发现局域网设备" : "正在读取终端信息…"}</td></tr>`;
     return;
@@ -411,18 +411,13 @@ export function renderClients(root, checkDirtyState) {
           <option value="default">默认分流</option><option value="direct">强制直连</option><option value="block">禁止联网</option>
           ${groupOptions(store.state.groups)}
         </select>
-        <select class="select" aria-label="终端排序" id="client-sort">
-          <option value="downloadBps">下载速率从高到低</option>
-          <option value="activeConns">活跃连接从多到少</option>
-          <option value="ip">IP 地址升序</option>
-        </select>
       </div>
       <div class="client-notice" role="status"></div>
       <div class="table-wrap"><table class="data-table"><thead><tr>
         <th>设备 / 地址</th><th>连接与速率</th><th>累计流量</th><th>分配策略</th><th>实时去向</th>
       </tr></thead><tbody></tbody></table></div>
     </div>
-    <p class="section-sub">在线状态根据 ARP 和连接表估算。流量按本页采样期间可见的连接统计，设备规则优先使用 MAC，缺少 MAC 时使用 IP。</p>
+    <p class="section-sub">固定按 IP 地址升序排列。在线状态根据 ARP 和连接表估算。流量按本页采样期间可见的连接统计，设备规则优先使用 MAC，缺少 MAC 时使用 IP。</p>
     <dialog id="client-drawer" aria-labelledby="client-drawer-name">
       <header><div><h2 id="client-drawer-name"></h2><small data-address></small></div><button class="btn" data-close autofocus>关闭</button></header>
       <div class="client-actions"><button class="btn" data-rename>改名</button><button class="btn" data-hide>隐藏</button></div>
@@ -451,9 +446,6 @@ export function renderClients(root, checkDirtyState) {
   route.value = store.clientFilter.route;
   if (!route.value) route.value = store.clientFilter.route = "all";
   route.onchange = () => { store.clientFilter.route = route.value; draw(); };
-  const sort = root.querySelector("#client-sort");
-  sort.value = store.clientFilter.sort;
-  sort.onchange = () => { store.clientFilter.sort = sort.value; draw(); };
   const body = root.querySelector("tbody");
   const scope = root.querySelector("#client-scope");
   scope.value = store.clientFilter.scope;

@@ -36,7 +36,7 @@ export const store = {
   clients: [],
   clientsLoaded: false,
   clientWarning: "",
-  clientFilter: { keyword: "", sort: "downloadBps", route: "all", scope: (() => {
+  clientFilter: { keyword: "", route: "all", scope: (() => {
     try { return localStorage.getItem("daestudio_client_scope") === "all" ? "all" : "routed"; } catch { return "routed"; }
   })() },
   clientTelemetry: "waiting",
