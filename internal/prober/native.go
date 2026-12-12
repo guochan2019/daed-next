@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -21,9 +22,13 @@ type nativeClient struct {
 }
 
 func discoverNative(ctx context.Context) *nativeClient {
-	addr := os.Getenv("DAESTUDIO_DAE_API_ADDR")
+	// Native probes measure a full HTTP request and are opt-in.  daed-next adds
+	// the loopback dae API for daemon statistics, so defaulting to 127.0.0.1:9527
+	// here would silently replace the panel's TCP latency probe on every install
+	// and make all nodes appear slower.
+	addr := strings.TrimSpace(os.Getenv("DAESTUDIO_DAE_API_ADDR"))
 	if addr == "" {
-		addr = "127.0.0.1:9527"
+		return nil
 	}
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil || !net.ParseIP(host).IsLoopback() {

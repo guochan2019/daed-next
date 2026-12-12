@@ -19,6 +19,13 @@ func TestPublicSubTwoMillisecondsIsNotHealthy(t *testing.T) {
 		t.Fatal(r)
 	}
 }
+func TestNativeProbeRequiresExplicitAddress(t *testing.T) {
+	t.Setenv("DAESTUDIO_DAE_API_ADDR", "")
+	if got := discoverNative(context.Background()); got != nil {
+		t.Fatalf("native probe must be opt-in, got %#v", got)
+	}
+}
+
 func TestNativeHTTPProbe(t *testing.T) {
 	var id string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

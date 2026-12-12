@@ -30,7 +30,8 @@ type SiteCheck struct {
 	LatencyMs int    `json:"latencyMs"`
 }
 
-// ProbeNodes uses dae's native HTTP check when the active node is available.
+// ProbeNodes uses dae's native HTTP check only when explicitly configured via
+// DAESTUDIO_DAE_API_ADDR. The default TCP entry probe stays the panel baseline.
 func ProbeNodes(ctx context.Context, nodes []model.Node, timeout time.Duration, mark int) []Result {
 	if len(nodes) == 0 {
 		return []Result{}
