@@ -449,7 +449,14 @@ func sampleClients(prev clientSample, lan []string) clientSample {
 		// live native-API flows. If the API is unavailable, the totals remain
 		// exactly as before.
 		s.carryTotals(prev)
-		if applyNativeStats(&s, prev.nativeFlows) {
+		elapsed := 0.0
+		if !prev.at.IsZero() {
+			elapsed = s.at.Sub(prev.at).Seconds()
+			if elapsed <= 0 || elapsed > 60 {
+				elapsed = 0
+			}
+		}
+		if applyNativeStats(&s, prev.nativeFlows, elapsed) {
 			s.warning = "无法读取 nf_conntrack；代理流量统计来自 dae native API，直连流量仅有路由信息"
 		}
 	}

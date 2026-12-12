@@ -33,7 +33,7 @@ func TestApplyNativeStats(t *testing.T) {
 		devices: make(clientTable),
 		local:   map[netip.Addr]bool{netip.MustParseAddr("192.168.1.99"): true},
 	}
-	if !applyNativeStats(&s, nil) {
+	if !applyNativeStats(&s, nil, 0) {
 		t.Fatal("applyNativeStats returned false")
 	}
 
@@ -44,8 +44,8 @@ func TestApplyNativeStats(t *testing.T) {
 	if d.ActiveConns != 2 || d.TotalUpload != 150 || d.TotalDownload != 260 {
 		t.Fatalf("unexpected .10 stats: %+v", d)
 	}
-	if d.UploadBps != 15 || d.DownloadBps != 26 {
-		t.Fatalf("unexpected .10 rates: %+v", d)
+	if d.UploadBps != 0 || d.DownloadBps != 0 {
+		t.Fatalf("first observation must not report a lifetime burst: %+v", d)
 	}
 
 	d = s.devices[netip.MustParseAddr("192.168.1.20")]

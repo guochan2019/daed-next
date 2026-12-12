@@ -34,7 +34,7 @@ type nativeConnectionList struct {
 // applyNativeStats fills the per-device counters that nf_conntrack used to
 // provide. dae's native API is authoritative for userspace-forwarded flows;
 // direct/pass-through traffic still has no per-flow bytes and is left at zero.
-func applyNativeStats(s *clientSample, prev map[string]flowBytes) bool {
+func applyNativeStats(s *clientSample, prev map[string]flowBytes, elapsed float64) bool {
 	if s == nil {
 		return false
 	}
@@ -54,17 +54,24 @@ func applyNativeStats(s *clientSample, prev map[string]flowBytes) bool {
 		dev := s.devices.device(ip)
 		dev.ActiveConns++
 		dev.Online = true
-		dev.UploadBps += nativeRate(c.UploadBytesPerSecond)
-		dev.DownloadBps += nativeRate(c.DownloadBytesPerSecond)
 
 		key := c.ID
 		if key == "" {
 			key = c.Src + "|" + c.Dst
 		}
 		cur := flowBytes{tx: nativeUint64(c.UploadBytes), rx: nativeUint64(c.DownloadBytes)}
-		old := prev[key]
-		dev.TotalUpload += int64(nativeDelta(cur.tx, old.tx))
-		dev.TotalDownload += int64(nativeDelta(cur.rx, old.rx))
+		old, known := prev[key]
+		up := nativeDelta(cur.tx, old.tx)
+		down := nativeDelta(cur.rx, old.rx)
+		dev.TotalUpload += int64(up)
+		dev.TotalDownload += int64(down)
+		// dae's /connections endpoint does not populate the *_per_second
+		// fields itself; derive rates from the byte delta between snapshots.
+		// Skip the first observation of a flow to avoid a lifetime-burst spike.
+		if known && elapsed > 0 {
+			dev.UploadBps += int64(float64(up) / elapsed)
+			dev.DownloadBps += int64(float64(down) / elapsed)
+		}
 		current[key] = cur
 	}
 	s.nativeFlows = current
