@@ -2,10 +2,11 @@
 
 [`dae`](https://github.com/daeuniverse/dae) eBPF 透明代理引擎的可视化控制面板，基于 [DaeStudio](https://github.com/skylink9119/DaeStudio)（MIT License）的下游构建。
 
-功能与上游一致，仅维护两个入口测速补丁：
+功能与上游一致，仅维护三个下游补丁：
 
 - 手动添加的私网 / CGNAT（Tailscale `100.64/10`）节点可参与面板测速；订阅节点仍拒绝，回环 / 链路本地 / 组播始终拒绝
 - 私网 / CGNAT 目标不再触发 `<2ms` 的“疑似透明代理拦截”判定
+- systemd 安装分支为 dae 增加文件日志，配合 `debug` 级别让「终端设备」在 LXC/旁路网关下能显示 IP → 出口
 
 ## 版本说明
 
@@ -13,6 +14,7 @@
 
 | 本仓库 | 对应上游 | 内容 |
 |---|---|---|
+| `v2.0.11` | `v2.0.9` | 上游全部功能 + 两个入口测速补丁 + 概览页实时吞吐行上移 + 终端设备日志链路修复 |
 | `v2.0.10` | `v2.0.9` | 上游全部功能 + 两个入口测速补丁 + 概览页实时吞吐行上移 |
 
 上游发布新版本后，按 [`docs/UPSTREAM.md`](docs/UPSTREAM.md) 同步并递增本仓库版本号；每个 release 说明都会标注对应的上游版本。
@@ -28,7 +30,7 @@ bash <(wget -qO- https://github.com/guochan2019/onekey-daes/releases/latest/down
 也可以从 [Releases](https://github.com/guochan2019/daed-next/releases/latest) 手动下载：
 
 ```bash
-VER=2.0.10
+VER=2.0.11
 curl -fLO "https://github.com/guochan2019/daed-next/releases/download/v${VER}/daed-next_${VER}_amd64.deb"
 curl -fLO "https://github.com/guochan2019/daed-next/releases/download/v${VER}/SHA256SUMS"
 sha256sum -c <(grep "daed-next_${VER}_amd64.deb" SHA256SUMS)
@@ -54,10 +56,10 @@ sudo dpkg -i "daed-next_${VER}_amd64.deb"
 要求 Go 1.27.4，项目零第三方依赖：
 
 ```bash
-make build VERSION=v2.0.9 DEFAULT_REPO=guochan2019/daed-next
-make build-all VERSION=v2.0.9 DEFAULT_REPO=guochan2019/daed-next
+make build VERSION=v2.0.11 DEFAULT_REPO=guochan2019/daed-next
+make build-all VERSION=v2.0.11 DEFAULT_REPO=guochan2019/daed-next
 
-DAED_NEXT_VERSION=2.0.9 sh ./scripts/package_release.sh
+DAED_NEXT_VERSION=2.0.11 sh ./scripts/package_release.sh
 ```
 
 推送严格 `vX.Y.Z` 格式的 tag 会触发 CI：测试 → 交叉编译 → 打包 → 回环探测回归 → 生成 `SHA256SUMS` → 发布 release。

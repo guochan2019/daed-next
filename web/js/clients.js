@@ -292,7 +292,7 @@ function draw() {
     store.clientWarning,
     skipped ? "已隐藏 " + skipped + " 台仅 ARP 发现且无专属策略的设备，可切换到「全部局域网设备」查看。" : "",
     state.routing.mode === "dsl" ? "当前使用 DSL，请切回分流规则的表格视图，或手动编辑 DSL。" : "",
-    store.clientTelemetry === "log_level_too_low" ? "当前内核日志级别不会记录逐连接分流，仅展示静态分配策略。可在「系统与日志」中改为 info 或 debug。" : "",
+    store.clientTelemetry === "log_level_too_low" ? "当前内核日志级别不会记录逐连接分流，仅展示静态分配策略。可在「系统与日志」中改为 debug。" : "",
   ].filter(Boolean).join(" · ");
 
   const body = root.querySelector("tbody");

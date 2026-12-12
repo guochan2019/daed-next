@@ -238,6 +238,7 @@ else
     chmod 0755 /usr/local/bin/daed-next
 
     DAE_PATH="$(command -v dae || echo /usr/bin/dae)"
+    mkdir -p /var/log/dae
     if [ ! -f /etc/systemd/system/dae.service ] && [ ! -f /lib/systemd/system/dae.service ] && [ ! -f /usr/lib/systemd/system/dae.service ]; then
         cat << DAESVCEOF > /etc/systemd/system/dae.service
 [Unit]
@@ -248,7 +249,7 @@ Wants=network-online.target
 [Service]
 Type=notify
 ExecStartPre=/bin/sh -c 'test -e /sys/kernel/btf/vmlinux'
-ExecStart=$DAE_PATH run --disable-timestamp -c /etc/dae/config.dae
+ExecStart=$DAE_PATH run --disable-timestamp --logfile /var/log/dae/dae.log --logfile-maxsize 30 --logfile-maxbackups 3 -c /etc/dae/config.dae
 ExecReload=$DAE_PATH reload \$MAINPID
 Restart=on-failure
 RestartSec=3s

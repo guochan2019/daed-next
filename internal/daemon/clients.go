@@ -454,7 +454,7 @@ func sampleClients(prev clientSample, lan []string) clientSample {
 
 // Clients shares one immutable snapshot across simultaneous dashboard requests.
 func (m *Manager) Clients(level string, aliases map[string]string, lan []string) ([]ClientDevice, string, string) {
-	enabled := level == "info" || level == "debug" || level == "trace"
+	enabled := level == "debug" || level == "trace"
 	if m.mockMode || runtime.GOOS != "linux" {
 		devices := []ClientDevice{
 			{IP: "192.168.1.12", MAC: "02:11:22:33:44:12", Hostname: "MacBook Pro", Interface: "br-lan", Online: true, ActiveConns: 34, UploadBps: 24576, DownloadBps: 1824000, TotalUpload: 36500000, TotalDownload: 430000000},

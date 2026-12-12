@@ -16,7 +16,7 @@ import (
 func TestClientsAuth(t *testing.T) {
 	s, h, _, _ := newTestServer(t)
 	s.mu.Lock()
-	s.state.Global.LogLevel = "info"
+	s.state.Global.LogLevel = "debug"
 	s.mu.Unlock()
 	auth := doJSON(t, h, http.MethodPost, "/api/v1/auth/update", map[string]any{"enabled": true, "username": "admin", "password": "StrongPassword123"}, nil)
 	var session struct{ Token string }
@@ -36,7 +36,7 @@ func TestClientsAuth(t *testing.T) {
 	if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &data) != nil || !data.OK || len(data.Clients) != 4 || data.Clients[0].IP == "" {
 		t.Fatalf("unexpected response: %d %s", r.Code, r.Body)
 	}
-	if data.LogLevel != "info" || data.RouteTelemetry != "mock" {
+	if data.LogLevel != "debug" || data.RouteTelemetry != "mock" {
 		t.Fatalf("wrong telemetry %s", r.Body.String())
 	}
 	for i, d := range data.Clients {
@@ -44,7 +44,7 @@ func TestClientsAuth(t *testing.T) {
 			t.Fatalf("missing mock route %+v", d)
 		}
 	}
-	for _, level := range []string{"warn", "error"} {
+	for _, level := range []string{"info", "warn", "error"} {
 		s.mu.Lock()
 		s.state.Global.LogLevel = level
 		s.mu.Unlock()
