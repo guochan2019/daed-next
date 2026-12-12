@@ -109,16 +109,17 @@ type ipv6Neighbor struct {
 }
 
 type clientSample struct {
-	ipv6Neigh  map[netip.Addr]ipv6Neighbor
-	prefixes   []netip.Prefix
-	owners     map[netip.Addr]netip.Addr
-	primaryMAC map[string]netip.Addr
-	at         time.Time
-	devices    clientTable
-	flows      map[flowKey]flowBytes
-	local      map[netip.Addr]bool
-	warning    string
-	telemetry  string
+	ipv6Neigh   map[netip.Addr]ipv6Neighbor
+	prefixes    []netip.Prefix
+	owners      map[netip.Addr]netip.Addr
+	primaryMAC  map[string]netip.Addr
+	at          time.Time
+	devices     clientTable
+	flows       map[flowKey]flowBytes
+	nativeFlows map[string]flowBytes
+	local       map[netip.Addr]bool
+	warning     string
+	telemetry   string
 }
 
 func lanInterface(name, wan string, configured []string) bool {
@@ -444,7 +445,13 @@ func sampleClients(prev clientSample, lan []string) clientSample {
 		s.warning = "无法读取 nf_conntrack，仅显示 DHCP 和 ARP 设备信息"
 		s.flows = prev.flows
 		s.indexNeighbors()
+		// Preserve totals from the previous sample, then add the delta of the
+		// live native-API flows. If the API is unavailable, the totals remain
+		// exactly as before.
 		s.carryTotals(prev)
+		if applyNativeStats(&s, prev.nativeFlows) {
+			s.warning = "无法读取 nf_conntrack；代理流量统计来自 dae native API，直连流量仅有路由信息"
+		}
 	}
 	if addrErr != nil {
 		s.warning = strings.TrimSpace(s.warning + " 无法读取本机地址，统计可能包含路由器流量")

@@ -797,6 +797,7 @@ func renderConfig(st model.AppState, p *UCIPolicy, legacyOrder bool) string {
 		b.WriteString(fmt.Sprintf("\n    fallback: %s\n", fb))
 	}
 	b.WriteString("}\n")
+	b.WriteString("\n# daed-next: local native API for per-client connection statistics\napi {\n    enabled: true\n    listen: '127.0.0.1:9527'\n    allow_anonymous_loopback: true\n}\n")
 
 	return b.String()
 }
