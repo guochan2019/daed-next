@@ -273,7 +273,7 @@ Wants=network-online.target
 [Service]
 Type=notify
 ExecStartPre=/bin/sh -c 'test -e /sys/kernel/btf/vmlinux'
-ExecStart=%s run --disable-timestamp -c %s
+ExecStart=%s run -c %s
 ExecReload=%s reload $MAINPID
 Restart=on-failure
 RestartSec=3s

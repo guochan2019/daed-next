@@ -249,7 +249,7 @@ Wants=network-online.target
 [Service]
 Type=notify
 ExecStartPre=/bin/sh -c 'test -e /sys/kernel/btf/vmlinux'
-ExecStart=$DAE_PATH run --disable-timestamp --logfile /var/log/dae/dae.log --logfile-maxsize 30 --logfile-maxbackups 3 -c /etc/dae/config.dae
+ExecStart=$DAE_PATH run --logfile /var/log/dae/dae.log --logfile-maxsize 30 --logfile-maxbackups 3 -c /etc/dae/config.dae
 ExecReload=$DAE_PATH reload \$MAINPID
 Restart=on-failure
 RestartSec=3s
