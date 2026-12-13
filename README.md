@@ -15,6 +15,7 @@
 
 | 本仓库 | 对应上游 | 内容 |
 |---|---|---|
+| `v2.1.2` | `v2.1.0` | 修正 v2.1.1 前端静态版本兜底 |
 | `v2.1.1` | `v2.1.0` | 上游全部功能 + 配置草稿保护 + 节点按需加载 + 下游探测/native 统计/日志/排序/告警补丁 |
 | `v2.0.17` | `v2.0.9` | 上游全部功能 + 两个入口测速补丁 + 概览页实时吞吐行上移 + 终端设备日志/统计 + 固定 IP 排序 + dae 日志时间戳 + native 探测显式 opt-in + LXC 告警精简 |
 | `v2.0.16` | `v2.0.9` | 上游全部功能 + 两个入口测速补丁 + 概览页实时吞吐行上移 + 终端设备日志/统计 + 固定 IP 排序 + dae 日志时间戳 + native 探测显式 opt-in |
@@ -38,7 +39,7 @@ bash <(wget -qO- https://github.com/guochan2019/onekey-daes/releases/latest/down
 也可以从 [Releases](https://github.com/guochan2019/daed-next/releases/latest) 手动下载：
 
 ```bash
-VER=2.1.1
+VER=2.1.2
 curl -fLO "https://github.com/guochan2019/daed-next/releases/download/v${VER}/daed-next_${VER}_amd64.deb"
 curl -fLO "https://github.com/guochan2019/daed-next/releases/download/v${VER}/SHA256SUMS"
 sha256sum -c <(grep "daed-next_${VER}_amd64.deb" SHA256SUMS)
@@ -64,10 +65,10 @@ sudo dpkg -i "daed-next_${VER}_amd64.deb"
 要求 Go 1.27.5，项目零第三方依赖：
 
 ```bash
-make build VERSION=v2.1.1 DEFAULT_REPO=guochan2019/daed-next
-make build-all VERSION=v2.1.1 DEFAULT_REPO=guochan2019/daed-next
+make build VERSION=v2.1.2 DEFAULT_REPO=guochan2019/daed-next
+make build-all VERSION=v2.1.2 DEFAULT_REPO=guochan2019/daed-next
 
-DAED_NEXT_VERSION=2.1.1 sh ./scripts/package_release.sh
+DAED_NEXT_VERSION=2.1.2 sh ./scripts/package_release.sh
 ```
 
 推送严格 `vX.Y.Z` 格式的 tag 会触发 CI：测试 → 交叉编译 → 打包 → 回环探测回归 → 生成 `SHA256SUMS` → 发布 release。

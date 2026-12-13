@@ -36,7 +36,7 @@ node --test tests/store.test.mjs
 # 6. 合回 main，发下游版本
 git switch main
 git merge --ff-only sync/upstream-v2.1.0
-git tag v2.1.1
+git tag v2.1.2
 git push origin main
 git push origin refs/tags/v2.1.1
 ```
@@ -64,7 +64,7 @@ git push --force origin main
 
 - 主版本/次版本跟随上游，下游补丁号独立递增。
 - 上游 `v2.0.9` → 下游 `v2.0.10` 至 `v2.0.17`。
-- 上游 `v2.1.0` → 下游 `v2.1.1`。
+- 上游 `v2.1.0` → 下游 `v2.1.2`（v2.1.1 的静态兜底版本修正）。
 - 不直接复用上游 tag，避免同名 tag 冲突。
 - 发布前同步修改：`Makefile VERSION`、`README.md` 版本映射、本文件映射表、`web/index.html` 静态兜底版本、`internal/daemon/panel_update.go` 默认版本。
 
@@ -88,6 +88,7 @@ git push --force origin main
 
 | 本仓库 | 对应上游 | 备注 |
 |---|---|---|
+| v2.1.2 | v2.1.0 | 修正前端静态版本兜底 |
 | v2.1.1 | v2.1.0 | 配置草稿保护 + 节点按需加载 + 下游补丁 D1-D8 |
 | v2.0.17 | v2.0.9 | LXC 告警精简 |
 | v2.0.16 | v2.0.9 | native probe 显式 opt-in |
