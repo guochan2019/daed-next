@@ -55,7 +55,7 @@ git push --force origin main
 - 上游普通业务改动：接受上游。
 - `docs/DOWNSTREAM.md` 的 D1-D8 补丁：保留本仓库行为，再吸收上游结构调整。
 - 上游删除 `docs/UPSTREAM.md`：保留本仓库版本。
-- `internal/prober/entry.go`：上游若重新禁止私网/CGNAT，必须恢复 D1/D2。
+- `internal/prober/entry.go`：上游版本不包含 D1/D2；合并时保留本仓库实现，禁止整文件接受上游。
 - `scripts/build_packages.py`：同时保留上游版本号变更与 D5 的 logfile 参数。
 - `web/js/app.js`、`web/js/store.js`：保留 D6/D7，同时合并上游草稿保护与节点懒加载。
 - `.github/workflows/release.yml`：保留本仓库精简流水线，不照搬上游 Docker/APK/offline 步骤。

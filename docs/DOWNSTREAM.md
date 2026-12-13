@@ -35,7 +35,7 @@
 - 本表 D1-D8 涉及文件：保留本表行为，再吸收上游必要结构变化。
 - 禁止 `git checkout --theirs <file>` 或 `git checkout --ours <file>` 整文件覆盖。
 - 遇到上游删除我们的文件（如 `docs/UPSTREAM.md`）：保留本仓库版本。
-- `internal/prober/entry.go` 是最高风险文件：上游可能重新禁止私网/CGNAT，必须恢复 D1/D2。
+- `internal/prober/entry.go` 是最高风险文件：上游版本本身不含 D1/D2；合并时必须保留本仓库实现，禁止整文件接受上游。
 - `scripts/build_packages.py`：保留上游版本号变更与我们的 logfile 参数，二者同时存在。
 - `web/js/app.js`、`web/js/store.js`：合并上游草稿保护/节点懒加载，同时保留 D6/D7。
 - `.github/workflows/release.yml`：保留下游精简流水线，不照搬上游 Docker/APK/offline 构建；只补必要测试。
