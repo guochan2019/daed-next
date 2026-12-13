@@ -68,7 +68,7 @@ func (s *Server) handleGeoDataUpdate(w http.ResponseWriter, r *http.Request) {
 		target = "all"
 	}
 
-	msg, status, rev, err := s.executeGeoDataUpdate(r.Context(), target, false)
+	msg, status, rev, err := s.executeGeoDataUpdate(r.Context(), target)
 	if err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
 			"ok":            false,
@@ -86,7 +86,7 @@ func (s *Server) handleGeoDataUpdate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) executeGeoDataUpdate(ctx context.Context, target string, preserveRevision bool) (string, daemon.GeoDataStatus, string, error) {
+func (s *Server) executeGeoDataUpdate(ctx context.Context, target string) (string, daemon.GeoDataStatus, string, error) {
 	s.mu.RLock()
 	cfg := s.state.GeoData
 	s.mu.RUnlock()
@@ -120,14 +120,12 @@ func (s *Server) executeGeoDataUpdate(ctx context.Context, target string, preser
 	}
 	prev := s.state.GeoData
 	s.state.GeoData = cur
-	var pErr error
-	if preserveRevision {
-		pErr = s.persistStatePreserveRevisionUnlocked()
-	} else {
-		pErr = s.persistStateUnlocked()
-	}
+	// Update results are runtime metadata. Only edits to GeoData settings
+	// should invalidate configuration drafts.
+	pErr := s.persistStatePreserveRevisionUnlocked()
 	if pErr != nil {
 		s.state.GeoData = prev
+		updateErr = errors.Join(updateErr, errors.New("保存分流数据库更新状态失败"))
 	}
 	rev := s.state.Revision
 	finalCfg := s.state.GeoData
@@ -153,7 +151,7 @@ func (s *Server) runGeoDataScheduler() {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-		_, _, _, err := s.executeGeoDataUpdate(ctx, "all", true)
+		_, _, _, err := s.executeGeoDataUpdate(ctx, "all")
 		cancel()
 		if err == nil {
 			lastFiredSlot = slotKey

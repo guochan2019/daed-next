@@ -1655,7 +1655,8 @@ kbd {
 @media (max-width: 600px) {
   .header { gap: 8px; padding-inline: 12px; }
   .header-right { gap: 6px; }
-  .dirty-hint { display: none; }
+  .dirty-hint { padding: 0; background: transparent; border: none; }
+  .dirty-hint span:last-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .section-top > .toolbar { width: 100%; }
   .section-top > .toolbar button { flex: 1 1 auto; }
   .outbound-title-wrap { gap: 10px; width: 100%; }
