@@ -9,7 +9,7 @@ export const store = {
   token: (() => { try { return localStorage.getItem("daed_next_token") || ""; } catch { return ""; } })(),
 
   state: null,
-  panelVersion: "v2.0.9",
+  panelVersion: "v2.1.0",
   updateRepo: "",
   geoDataStatus: null,
   geoUpdating: false,
@@ -109,7 +109,9 @@ export async function apiFetch(path, options = {}) {
     }
     if (resp.status === 409) throw new Error(data.error || "配置版本冲突，请刷新后重试");
     const nextRevision = data.revision || data.state?.revision;
-    if (resp.ok && data.ok && nextRevision && store.state) {
+    // A probe or preview can observe a newer server revision without merging its configuration.
+    if (options.method === "POST" && IF_MATCH_ENDPOINTS.has(path) && resp.ok && data.ok &&
+        nextRevision && store.state && store.state.revision === expectedRevision) {
       store.state.revision = nextRevision;
     }
     if (!resp.ok && !data.error) throw new Error("服务返回 HTTP " + resp.status);
@@ -139,9 +141,9 @@ export function toast(message, type = "info") {
 
 export function formatBytes(bytes) {
   const n = Number(bytes || 0);
-  if (n <= 0) return "0 B";
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
-  const idx = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
+  const idx = Math.min(units.length - 1, Math.max(0, Math.floor(Math.log(n) / Math.log(1024))));
   return (n / Math.pow(1024, idx)).toFixed(idx === 0 ? 0 : 2) + " " + units[idx];
 }
 

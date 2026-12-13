@@ -39,6 +39,7 @@ const chart = new TrafficChart(36);
 let statsTimer = null;
 let statsPending = false;
 let modalLocked = false;
+let modalOpener = null;
 let overviewResizeObserver = null;
 const expandedOverviewGroups = new Set();
 
@@ -81,7 +82,7 @@ function saveBaseline(pending = false) {
   pendingApply = pending;
   failedSnapshot = null;
   rawDraft = null;
-  checkDirtyState();
+  syncDirtyUI(pending);
 }
 
 function checkDirtyState() {
@@ -102,13 +103,17 @@ function syncDirtyUI(dirty) {
 async function initApp() {
   bindGlobalEvents();
   await loadBootstrap();
-  checkConnectivitySilent();
+  if (store.state) checkConnectivitySilent();
   startTelemetryLoop();
 }
 
 async function loadBootstrap() {
   try {
+    const previous = store.state;
+    const revision = previous?.revision;
     const data = await apiFetch("/api/v1/bootstrap");
+    if (previous !== store.state || revision !== store.state?.revision) return;
+    if (!data.state) throw new Error(data.error || "服务未返回配置");
     if (store.state && (store.dirty || store.applying)) return;
     store.state = normalizeState(data.state);
     const cached = new Map((data.probeResults || []).map(result => [result.id, result]));
@@ -117,7 +122,7 @@ async function loadBootstrap() {
       const result = cached.get(node.id);
       if (result) measurements.set(node.id, { ...result, uri: node.uri });
     }
-    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.9";
+    store.panelVersion = data.panelVersion || store.panelVersion || "v2.1.1";
     store.updateRepo = data.updateRepo ?? store.state?.updateRepo ?? "";
     store.geoDataStatus = data.geoDataStatus || store.geoDataStatus;
     store.configDae = data.configDae || "";
@@ -141,7 +146,19 @@ async function loadBootstrap() {
       openLoginModal();
       return;
     }
-    document.getElementById("view-root").textContent = "加载状态失败：" + err.message;
+    if (!store.state) {
+      const root = document.getElementById("view-root");
+      root.textContent = "加载状态失败：" + err.message + " ";
+      const retry = document.createElement("button");
+      retry.className = "btn btn-sm";
+      retry.textContent = "重新加载";
+      retry.onclick = async () => {
+        retry.disabled = true;
+        await loadBootstrap();
+        if (store.state) checkConnectivitySilent();
+      };
+      root.append(retry);
+    }
     toast("加载状态失败: " + err.message, "error");
   }
 }
@@ -164,7 +181,7 @@ async function checkConnectivitySilent(manual = false) {
 function startTelemetryLoop() {
   if (statsTimer) clearInterval(statsTimer);
   statsTimer = setInterval(async () => {
-    if (!store.state || statsPending || document.hidden || store.applying) return;
+    if (!store.state || modalLocked || statsPending || document.hidden || store.applying) return;
     statsPending = true;
     try {
       const showLogs = store.activeTab === "system" && store.systemSubTab === "logs";
@@ -212,7 +229,9 @@ function startTelemetryLoop() {
       } else if (store.activeTab === "system" && store.systemSubTab === "logs") {
         renderLogsListDOM();
       }
-    } catch (_) {
+    } catch (err) {
+      if (err.unauthorized && !modalLocked && document.getElementById("modal-overlay")?.classList.contains("hidden")
+          && !document.querySelector("#clients-view dialog[open]")) openLoginModal();
       if (store.activeTab === "system" && store.systemSubTab === "logs") {
         store.logsFetchError = true;
         renderLogsListDOM();
@@ -522,8 +541,16 @@ function switchTab(tab) {
 
 function bindGlobalEvents() {
   for (const event of ["input", "change"]) {
-    document.addEventListener(event, checkDirtyState);
+    document.addEventListener(event, ({ target }) => {
+      if (target.matches("#nd-search, #nd-region, #nd-proto, #nd-sort, #lg-q, #clients-view input[type=search]")) return;
+      checkDirtyState();
+    });
   }
+  window.addEventListener("beforeunload", (event) => {
+    if (!store.dirty || (rawDraft === null && configurationSnapshot(store.state) === savedSnapshot)) return;
+    event.preventDefault();
+    event.returnValue = true;
+  });
   document.getElementById("nav-list")?.addEventListener("click", (e) => {
     const btn = e.target.closest(".nav-btn");
     if (btn?.dataset.tab) switchTab(btn.dataset.tab);
@@ -1136,22 +1163,25 @@ function renderProxiesAndSubs(root) {
   const nf = store.nodeFilter;
   const protocols = ["ALL", ...new Set(allNodes.map((n) => (n.protocol || "").toLowerCase()).filter(Boolean))];
 
-  const filtered = allNodes
-    .filter((n) => {
-      if (nf.region !== "ALL" && (n.region || "OTHER") !== nf.region) return false;
-      if (nf.protocol !== "ALL" && (n.protocol || "").toLowerCase() !== nf.protocol) return false;
-      if (nf.keyword) {
-        const q = nf.keyword.toLowerCase();
-        if (!`${n.name} ${n.address} ${n.tag} ${n.subTag}`.toLowerCase().includes(q)) return false;
-      }
-      return true;
-    })
-    .sort((a, b) => {
-      if (nf.sortBy === "name") return (a.name || "").localeCompare(b.name || "");
-      const la = measurement(a)?.alive ? measurement(a).latencyMs : Infinity;
-      const lb = measurement(b)?.alive ? measurement(b).latencyMs : Infinity;
-      return la - lb;
-    });
+  const byId = new Map(allNodes.map(node => [node.id, node]));
+  function filterNodes() {
+    const q = nf.keyword.trim().toLowerCase();
+    return allNodes
+      .filter((n) => {
+        if (nf.region !== "ALL" && (n.region || "OTHER") !== nf.region) return false;
+        if (nf.protocol !== "ALL" && (n.protocol || "").toLowerCase() !== nf.protocol) return false;
+        if (q) {
+          if (!`${n.name} ${n.address} ${n.tag} ${n.subTag}`.toLowerCase().includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (nf.sortBy === "name") return (a.name || "").localeCompare(b.name || "");
+        const la = measurement(a)?.alive ? measurement(a).latencyMs : Infinity;
+        const lb = measurement(b)?.alive ? measurement(b).latencyMs : Infinity;
+        return la - lb;
+      });
+  }
 
   root.innerHTML = `
     <div class="section-top">
@@ -1240,7 +1270,7 @@ function renderProxiesAndSubs(root) {
     <div class="panel">
       <div class="panel-head">
         <div class="toolbar">
-          <span class="panel-title">节点列表 (${filtered.length}/${allNodes.length})</span>
+          <span class="panel-title" id="nd-count" aria-live="polite"></span>
           <input id="nd-search" class="input input-sm" style="width:210px;" placeholder="搜索名称 / 地址 / 标签..." value="${escapeHTML(nf.keyword)}" />
           <select id="nd-region" class="select select-sm" style="width:115px;">
             <option value="ALL" ${nf.region === "ALL" ? "selected" : ""}>全部地区</option>
@@ -1263,7 +1293,12 @@ function renderProxiesAndSubs(root) {
     </div>
   `;
 
-  renderNodeCards(root, filtered, probeBadge);
+  function redrawNodes() {
+    const filtered = filterNodes();
+    setText("nd-count", `节点列表 (${filtered.length}/${allNodes.length})`);
+    renderNodeCards(root, filtered, probeBadge, bindNodeActions);
+  }
+  redrawNodes();
   root.querySelector("#px-clash-import").onclick = () => openClashImporter();
   root.querySelector("#px-btn-add-sub")?.addEventListener("click", () => openSubModal(null));
   root.querySelector("#px-btn-add-node")?.addEventListener("click", () => openNodeModal(null));
@@ -1320,10 +1355,7 @@ function renderProxiesAndSubs(root) {
     const applySearch = (val) => {
       expandNodeList();
       nf.keyword = val;
-      renderProxiesAndSubs(root);
-      const inp = root.querySelector("#nd-search");
-      inp?.focus();
-      inp?.setSelectionRange(inp.value.length, inp.value.length);
+      redrawNodes();
     };
     searchEl.addEventListener("compositionstart", () => { composing = true; });
     searchEl.addEventListener("compositionend", (e) => {
@@ -1338,54 +1370,56 @@ function renderProxiesAndSubs(root) {
   root.querySelector("#nd-region")?.addEventListener("change", (e) => {
     expandNodeList();
     nf.region = e.target.value;
-    renderProxiesAndSubs(root);
+    redrawNodes();
   });
   root.querySelector("#nd-proto")?.addEventListener("change", (e) => {
     expandNodeList();
     nf.protocol = e.target.value;
-    renderProxiesAndSubs(root);
+    redrawNodes();
   });
   root.querySelector("#nd-sort")?.addEventListener("change", (e) => {
     nf.sortBy = e.target.value;
-    renderProxiesAndSubs(root);
+    redrawNodes();
   });
 
-  // Node row actions
-  root.querySelectorAll("[data-nd-tog]").forEach((chk) => {
-    chk.addEventListener("change", () => {
-      const n = store.state.nodes.find((x) => x.id === chk.dataset.ndTog);
-      if (n) {
-        n.enabled = chk.checked;
+  function bindNodeActions(batch) {
+    // Node row actions
+    batch.querySelectorAll("[data-nd-tog]").forEach((chk) => {
+      chk.addEventListener("change", () => {
+        const n = byId.get(chk.dataset.ndTog);
+        if (n) {
+          n.enabled = chk.checked;
+          reconcileGroupsWithActivePool();
+          checkDirtyState();
+          renderProxiesAndSubs(root);
+        }
+      });
+    });
+    batch.querySelectorAll("[data-nd-probe]").forEach((btn) => {
+      btn.addEventListener("click", () => probeNodes([btn.dataset.ndProbe]));
+    });
+    batch.querySelectorAll("[data-nd-edit]").forEach((btn) => {
+      const n = byId.get(btn.dataset.ndEdit);
+      if (n) btn.addEventListener("click", () => openNodeModal(n));
+    });
+    batch.querySelectorAll("[data-nd-copy]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const n = byId.get(btn.dataset.ndCopy);
+        if (n?.uri) {
+          const ok = await copyTextSafe(n.uri);
+          toast(ok ? "节点链接已复制" : "复制失败，请手动复制", ok ? "success" : "error");
+        }
+      });
+    });
+    batch.querySelectorAll("[data-nd-del]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        store.state.nodes = store.state.nodes.filter((x) => x.id !== btn.dataset.ndDel);
         reconcileGroupsWithActivePool();
         checkDirtyState();
         renderProxiesAndSubs(root);
-      }
+      });
     });
-  });
-  root.querySelectorAll("[data-nd-probe]").forEach((btn) => {
-    btn.addEventListener("click", () => probeNodes([btn.dataset.ndProbe]));
-  });
-  root.querySelectorAll("[data-nd-edit]").forEach((btn) => {
-    const n = store.state.nodes.find((x) => x.id === btn.dataset.ndEdit);
-    if (n) btn.addEventListener("click", () => openNodeModal(n));
-  });
-  root.querySelectorAll("[data-nd-copy]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const n = store.state.nodes.find((x) => x.id === btn.dataset.ndCopy);
-      if (n?.uri) {
-        const ok = await copyTextSafe(n.uri);
-        toast(ok ? "节点链接已复制" : "复制失败，请手动复制", ok ? "success" : "error");
-      }
-    });
-  });
-  root.querySelectorAll("[data-nd-del]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      store.state.nodes = store.state.nodes.filter((x) => x.id !== btn.dataset.ndDel);
-      reconcileGroupsWithActivePool();
-      checkDirtyState();
-      renderProxiesAndSubs(root);
-    });
-  });
+  }
 }
 
 function openSubModal(existing) {
@@ -3635,9 +3669,9 @@ function renderSysLogs(container) {
           <div>
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="panel-title">DaeStudio 面板更新</span>
-              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.9")}</span>
+              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.1.1")}</span>
             </div>
-            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.9")} · 支持在线检测与 SHA-256 校验升级</div>
+            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.1.1")} · 支持在线检测与 SHA-256 校验升级</div>
           </div>
           <div class="toolbar">
             <a id="panel-release-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">发行说明</a>
@@ -3819,6 +3853,7 @@ function renderSysLogs(container) {
   });
 }
 
+const renderedLogs = new WeakMap();
 function renderLogsListDOM() {
   const box = document.getElementById("lg-box");
   if (!box) return;
@@ -3848,9 +3883,9 @@ function renderLogsListDOM() {
         </div>`;
       })
       .join("") || `<div class="text-muted">${store.logSource === 'core' ? '暂无内核日志；请确认内核运行状态及日志级别。' : '暂无面板操作记录'}</div>`;
-  if (box.dataset.logContent !== html) {
+  if (renderedLogs.get(box) !== html) {
     box.innerHTML = html;
-    box.dataset.logContent = html;
+    renderedLogs.set(box, html);
     box.scrollTop = store.oldestLogs && follow ? box.scrollHeight : oldScroll;
   }
 }
@@ -3915,17 +3950,25 @@ function openLoginModal() {
 }
 
 function openModal({ title, bodyHTML, footerHTML, onMount, locked = false }) {
+  const app = document.getElementById("app");
+  if (!app.inert) modalOpener = document.activeElement;
+  app.inert = true;
   modalLocked = Boolean(locked);
   document.getElementById("modal-title").textContent = title;
   document.getElementById("modal-body").innerHTML = bodyHTML;
   document.getElementById("modal-footer").innerHTML = footerHTML || "";
   document.getElementById("modal-close")?.classList.toggle("hidden", modalLocked);
   document.getElementById("modal-overlay").classList.remove("hidden");
-  if (onMount) onMount(document.getElementById("modal-box"));
+  const box = document.getElementById("modal-box");
+  if (onMount) onMount(box);
+  if (!box.contains(document.activeElement)) box.focus({ preventScroll: true });
 }
 
 function closeModal(force = false) {
   if (modalLocked && force !== true) return;
+  document.getElementById("app").inert = false;
+  modalOpener?.focus?.({ preventScroll: true });
+  modalOpener = null;
   modalLocked = false;
   document.getElementById("modal-overlay")?.classList.add("hidden");
 }

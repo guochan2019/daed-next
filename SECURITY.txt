@@ -6,7 +6,7 @@ core update downloads, traffic counters, browser rendering, installers and relea
 This is a source review and automated testing, not a guarantee of absence of vulnerabilities.
 
 Release fixes
-- Build with Go 1.27.4. The older Go 1.26.2 toolchain produced 22 reachable standard-library advisories in govulncheck; the updated source scan reports no known vulnerabilities.
+- v2.1.0 uses Go 1.27.5 for release builds. The pre-release govulncheck scan found four reachable standard-library advisories with Go 1.27.4.
 - Block arbitrary hostname access to unauthenticated APIs to mitigate DNS rebinding. Use the router IP while password protection is disabled.
 - Revalidate authentication after obtaining the configuration mutation lock; reject credentials changed during password verification. Bound concurrent login work and login rate-limit map size.
 - Subscription transport never uses environment HTTP proxies, so actual destination IP checks cannot be delegated away. Close idle transports after fetches.

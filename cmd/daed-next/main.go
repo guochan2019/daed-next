@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -108,7 +109,11 @@ func main() {
 
 	fmt.Printf("============================================================\n")
 	fmt.Printf("  DaeStudio (daed-next) %s Ready\n", daemon.PanelVersion)
-	fmt.Printf("  Listen URL  : http://localhost%s\n", *listen)
+	address := *listen
+	if host, port, err := net.SplitHostPort(address); err == nil && host == "" {
+		address = net.JoinHostPort("localhost", port)
+	}
+	fmt.Printf("  Listen URL  : http://%s\n", address)
 	fmt.Printf("  State File  : %s\n", statePath)
 	fmt.Printf("  Config File : %s\n", *configPath)
 	fmt.Printf("============================================================\n")

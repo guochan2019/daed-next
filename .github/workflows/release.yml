@@ -23,12 +23,13 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
 
       - name: Test and vet
         run: |
           go test -race ./...
           go vet ./...
+          node --test tests/clients.test.mjs tests/store.test.mjs
 
       - name: Cross-compile binaries & package installers
         env:

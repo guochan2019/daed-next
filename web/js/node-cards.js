@@ -23,22 +23,42 @@ function setCollapsed(value) {
   try { localStorage.setItem(key, value ? "1" : "0"); } catch {}
 }
 
-export function renderNodeCards(root, nodes, probeBadge) {
+export function renderNodeCards(root, nodes, probeBadge, bindActions) {
   const grid = root.querySelector("#nd-grid");
   const toggle = root.querySelector("#nd-collapse");
   const more = root.querySelector("#nd-more");
+  grid.replaceChildren();
+  let rendered = 0;
   const sync = () => {
     grid.hidden = collapsed;
     toggle.textContent = collapsed ? "▸ 展开列表" : "▾ 收起列表";
     toggle.setAttribute("aria-expanded", String(!collapsed));
     more.hidden = true;
-    if (collapsed || !grid.isConnected) return;
+    if (!grid.isConnected) return;
+    if (collapsed) {
+      grid.replaceChildren();
+      rendered = 0;
+      return;
+    }
+    if (!nodes.length) {
+      if (!grid.firstChild) grid.append(E("div", {class: "empty-box"}, ["未找到匹配的节点"]));
+      return;
+    }
     const columns = parseInt(getComputedStyle(grid).getPropertyValue("--nd-columns"), 10) || 1;
     const limit = columns * 2;
     more.hidden = nodes.length <= limit;
     more.textContent = expanded ? "只看两行" : "展开全部（" + nodes.length + "）";
     more.setAttribute("aria-expanded", String(expanded));
-    for (let i = 0; i < nodes.length; i++) grid.children[i].hidden = !expanded && i >= limit;
+    const count = expanded ? nodes.length : Math.min(limit, nodes.length);
+    while (rendered > count) {
+      grid.lastChild.remove();
+      rendered--;
+    }
+    if (rendered === count) return;
+    const batch = document.createDocumentFragment();
+    for (; rendered < count; rendered++) batch.append(makeCard(nodes[rendered]));
+    bindActions(batch);
+    grid.append(batch);
   };
   toggle.onclick = () => { setCollapsed(!collapsed); sync(); };
   more.onclick = () => {
@@ -46,8 +66,7 @@ export function renderNodeCards(root, nodes, probeBadge) {
     try { localStorage.setItem("daestudio_nodes_show_all", expanded ? "1" : "0"); } catch {}
     sync();
   };
-  if (!nodes.length) grid.append(E("div", {class: "empty-box"}, ["未找到匹配的节点"]));
-  for (const node of nodes) {
+  function makeCard(node) {
     const name = node.name || node.tag;
     const address = String(node.address || "");
     const endpoint = (address.includes(":") && !address.startsWith("[") ? "[" + address + "]" : address) + ":" + node.port;
@@ -57,7 +76,7 @@ export function renderNodeCards(root, nodes, probeBadge) {
     latency.innerHTML = probeBadge(node);
     const buttons = [["probe","测速"], ["edit","编辑"], ["copy","复制"], ["del","删除"]].map(([id,label]) =>
       E("button", {type:"button", class:"btn btn-sm " + (id === "del" ? "btn-danger-text" : "btn-subtle"), ["data-nd-" + id]:node.id}, [label]));
-    grid.append(E("article", {class:"nd-card" + (check.checked ? "" : " row-disabled")}, [
+    return E("article", {class:"nd-card" + (check.checked ? "" : " row-disabled")}, [
       E("div", {class:"nd-line"}, [
         E("label", {class:"toggle"}, [check, E("span", {class:"toggle-slider"})]),
         E("strong", {class:"nd-name", title:name + " · " + node.tag}, [name]),
@@ -69,13 +88,13 @@ export function renderNodeCards(root, nodes, probeBadge) {
         E("span", {class:"mono nd-address", title:endpoint}, [endpoint])
       ]),
       E("div", {class:"nd-actions"}, buttons)
-    ]));
+    ]);
   }
   sync();
   observer?.disconnect();
-  observer = new ResizeObserver(() => {
+  observer = new ResizeObserver((_, current) => {
     if (grid.isConnected) sync();
-    else observer.disconnect();
+    else current.disconnect();
   });
   observer.observe(grid);
 }
