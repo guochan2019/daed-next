@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DaeStudio · dae 控制中心</title>
+  <link rel="icon" href="/img/skybyte-s.png" />
   <link rel="stylesheet" href="/css/app.css" />
   <link rel="stylesheet" href="/css/glass.css" />
 </head>
@@ -24,8 +25,9 @@
         </div>
       </div>
 
-      <nav id="nav-list" class="nav">
-        <button class="nav-btn active" data-tab="overview">
+      <nav id="nav-list" class="nav" aria-label="主导航">
+        <div class="nav-caption">运行监控</div>
+        <button class="nav-btn active" data-tab="overview" aria-current="page">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
           <span>概览与选路</span>
         </button>
@@ -34,6 +36,7 @@
           <span>终端设备</span>
           <span id="badge-clients" class="nav-badge">—</span>
         </button>
+        <div class="nav-caption">代理配置</div>
         <button class="nav-btn" data-tab="proxies">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>
           <span>节点与订阅</span>
@@ -49,6 +52,7 @@
           <span>分流规则</span>
           <span id="badge-rules" class="nav-badge">0</span>
         </button>
+        <div class="nav-caption">维护</div>
         <button class="nav-btn" data-tab="system">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span>系统与日志</span>
@@ -58,7 +62,7 @@
       <div class="sidebar-foot">
         <div class="foot-row">
           <span class="text-muted">面板版本</span>
-          <button id="side-panel-ver" type="button" class="tag tag-primary mono ver-pill-btn" title="点击查看面板版本与检测更新">v2.1.1</button>
+          <button id="side-panel-ver" type="button" class="tag tag-primary mono ver-pill-btn" title="点击查看面板版本与检测更新">v2.1.2</button>
         </div>
         <div class="foot-row">
           <span class="text-muted">核心版本</span>
@@ -75,12 +79,12 @@
     <div class="workspace">
       <header class="header">
         <div class="header-left">
-          <button id="btn-mobile-menu" class="icon-btn mobile-only" aria-label="Menu">
+          <button id="btn-mobile-menu" class="icon-btn mobile-only" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
           </button>
-          <div id="service-pill" class="state-badge online">
+          <div id="service-pill" class="state-badge">
             <span class="dot"></span>
-            <span id="service-status-text">运行中</span>
+            <span id="service-status-text">连接中</span>
           </div>
           <div class="header-rates mono">
             <span class="rate-pill-down">↓ <strong id="top-down-speed">0 B/s</strong></span>
@@ -94,7 +98,12 @@
             <span class="dirty-dot"></span>
             <span>配置已修改，待应用</span>
           </span>
-          <button id="btn-theme" class="btn btn-subtle btn-sm" aria-label="深色模式" aria-pressed="false" title="切换深浅色外观">☾ 深色</button>
+          <button id="btn-theme" class="btn btn-subtle btn-sm" aria-label="深色模式" aria-pressed="false" title="切换深浅色外观">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <path class="moon" d="M11 3a9 9 0 1 0 10 10A8 8 0 0 1 11 3Z"/>
+              <path class="sun" d="M17 12a5 5 0 1 0-10 0 5 5 0 1 0 10 0 M12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5M18.5 18.5 20 20M4 20l1.5-1.5M18.5 5.5 20 4"/>
+            </svg>
+            <span>深色</span></button>
           <button id="btn-glass" type="button" class="btn btn-subtle btn-sm" aria-label="液态玻璃" aria-pressed="false" title="液态玻璃">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 2C10 6 5 10 5 15a7 7 0 0 0 14 0c0-5-5-9-7-13Z"/><path d="M8.5 15.5a3.5 3.5 0 0 0 3 3"/></svg>
             <span>液态玻璃</span>

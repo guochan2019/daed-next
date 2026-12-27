@@ -1602,13 +1602,7 @@ func (s *Server) handleSubParse(w http.ResponseWriter, r *http.Request) {
 		candidate.Subscriptions = append(candidate.Subscriptions, subObj)
 	}
 
-	var keptNodes []model.Node
-	for _, n := range candidate.Nodes {
-		if n.SubID != subID {
-			keptNodes = append(keptNodes, n)
-		}
-	}
-	candidate.Nodes = append(keptNodes, preserveNodeIDs(candidate.Nodes, nodes, subID)...)
+	candidate.Nodes = replaceSubscriptionNodes(candidate.Nodes, nodes, subID)
 	// A refresh can reorder nodes, but may not invalidate an active pin.
 	if found && s.validateOutbounds(previous) == nil {
 		if err := s.validateOutbounds(candidate); err != nil {
@@ -2131,6 +2125,22 @@ func preserveNodeIDs(existing, fresh []model.Node, subID string) []model.Node {
 	return fresh
 }
 
+// Reuse the subscription's slots so an unchanged refresh cannot move a
+// fixed-index selection. Append any additional nodes after the existing pool.
+func replaceSubscriptionNodes(existing, fresh []model.Node, subID string) []model.Node {
+	fresh = preserveNodeIDs(existing, fresh, subID)
+	merged := make([]model.Node, 0, len(existing))
+	for _, n := range existing {
+		if n.SubID != subID {
+			merged = append(merged, n)
+		} else if len(fresh) > 0 {
+			merged = append(merged, fresh[0])
+			fresh = fresh[1:]
+		}
+	}
+	return append(merged, fresh...)
+}
+
 func (s *Server) runSubscriptionScheduler() {
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
@@ -2227,19 +2237,7 @@ func (s *Server) refreshSingleSubBackground(sub model.Subscription) bool {
 	if !found {
 		return false
 	}
-	// Keep the positions of other subscriptions and manual nodes. Appending
-	// the whole source at the end used to change fixed-index selections.
-	nodes = preserveNodeIDs(candidate.Nodes, nodes, sub.ID)
-	merged := make([]model.Node, 0, len(candidate.Nodes))
-	for _, n := range candidate.Nodes {
-		if n.SubID != sub.ID {
-			merged = append(merged, n)
-		} else if len(nodes) > 0 {
-			merged = append(merged, nodes[0])
-			nodes = nodes[1:]
-		}
-	}
-	candidate.Nodes = append(merged, nodes...)
+	candidate.Nodes = replaceSubscriptionNodes(candidate.Nodes, nodes, sub.ID)
 	if s.validateOutbounds(candidate) != nil {
 		return false
 	}

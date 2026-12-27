@@ -14,6 +14,48 @@ import (
 	"daed-next/internal/ruleset"
 )
 
+func TestManualSubscriptionRefreshPreservesNodeOrder(t *testing.T) {
+	s, h, _, _ := newTestServer(t)
+	const a = "trojan://example@192.0.2.1:443#A"
+	const b = "trojan://example@192.0.2.2:443#B"
+	const c = "trojan://example@192.0.2.3:443#C"
+	refresh := func(body string) {
+		t.Helper()
+		resp := doJSON(t, h, "POST", "/api/v1/subscriptions/parse", map[string]string{
+			"id": "extra", "tag": "extra", "rawContent": body,
+		}, nil)
+		if resp.Code != 200 || !strings.Contains(resp.Body.String(), `"ok":true`) {
+			t.Fatalf("refresh failed: %d %s", resp.Code, resp.Body)
+		}
+	}
+
+	s.state.Subscriptions = []model.Subscription{{ID: "other", Tag: "other", Enabled: true}}
+	s.state.Nodes = nil
+	s.state.Groups = []model.Group{{Name: "proxy", Enabled: true, Policy: "fixed", FixedIndex: 0}}
+	s.state.Routing = model.RoutingConfig{Mode: "visual", Fallback: "proxy"}
+	refresh(a + "\n" + b)
+	first, second := s.state.Nodes[0], s.state.Nodes[1]
+	second.Enabled = false
+	manual := model.Node{ID: "manual", Tag: "manual", Enabled: true, URI: "trojan://example@192.0.2.4:443#manual"}
+	other := model.Node{ID: "other", Tag: "other", SubID: "other", SubTag: "other", Enabled: true, URI: "trojan://example@192.0.2.5:443#other"}
+	original := []model.Node{first, manual, second, other}
+	s.state.Nodes = slices.Clone(original)
+	config := s.renderConfig(s.state)
+
+	refresh(a + "\n" + b)
+	if !slices.Equal(s.state.Nodes, original) || s.renderConfig(s.state) != config {
+		t.Fatal("unchanged refresh moved a node or changed the fixed-index configuration")
+	}
+	refresh(a + "\n" + b + "\n" + c)
+	if len(s.state.Nodes) != 5 || !slices.Equal(s.state.Nodes[:4], original) || s.state.Nodes[4].URI != c {
+		t.Fatal("new node should be appended after existing positions")
+	}
+	refresh(b)
+	if !slices.Equal(s.state.Nodes, []model.Node{second, manual, other}) {
+		t.Fatal("shrinking the subscription lost node settings or displaced other sources")
+	}
+}
+
 func TestScheduledSubscriptionNoOp(t *testing.T) {
 	// Supply an HTTP transcript locally. No provider is contacted.
 	dir := t.TempDir()

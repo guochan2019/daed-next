@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """
 DaeStudio (daed-next) Local Preview & Fallback Server (Zero External Dependencies)
-Mirrors the exact /api/v1/* contract of the Go single-binary server so you can preview,
-develop, convert subscriptions, compile/import config.dae, and probe nodes immediately
-even on hosts without Go installed.
+Implements the panel's local preview API without a running dae instance.
+Router telemetry, network checks and remote rule set updates are unavailable.
 """
 
 import argparse
@@ -23,11 +22,13 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB_DIR = os.path.join(ROOT_DIR, "web")
+PANEL_VERSION = "v2.1.2"
 
 REGION_REGEX_MAP = {
     "HK": r"HK|Hong\s*Kong|香港|港",
@@ -435,6 +436,14 @@ def render_routing_rule_expr(r: dict) -> str:
     return f"{lhs} -> {(r.get('outbound') or 'direct').strip()}"
 
 
+def dns_request_fallback(dns: dict) -> str:
+    fallback = (dns.get("requestFallback") or "").strip()
+    upstreams = dns.get("upstreams") or []
+    if not fallback and upstreams:
+        fallback = sanitize_ident(upstreams[-1].get("tag", ""))
+    return fallback or "asis"
+
+
 def render_config_dae(st: dict) -> str:
     out = [
         "# ==============================================================================",
@@ -502,9 +511,15 @@ def render_config_dae(st: dict) -> str:
 
     dns = st.get("dns") or {}
     if dns.get("mode") == "dsl" and (dns.get("rawDsl") or "").strip():
-        for ln in dns["rawDsl"].strip().splitlines():
+        raw = dns["rawDsl"].strip()
+        for ln in extract_top_blocks(raw).get("dns", raw).strip().splitlines():
             out.append("    " + ln)
     else:
+        bind = (dns.get("bind") or "").strip()
+        if bind:
+            out.append(f"    bind: '{esc_sq(bind)}'")
+        if dns.get("ipVersionPrefer") in (4, 6):
+            out.append(f"    ipversion_prefer: {dns['ipVersionPrefer']}")
         out.append("    upstream {")
         for up in dns.get("upstreams") or []:
             tag = sanitize_ident(up.get("tag", ""))
@@ -515,22 +530,23 @@ def render_config_dae(st: dict) -> str:
                 out.append(f"        {tag}: '{esc_sq(url)}'")
         out.append("    }")
         out.append("    routing {")
-        out.append("        request {")
-        for r in dns.get("requestRules") or []:
-            if r.get("enabled", True) and r.get("expr"):
+        response_fb = (dns.get("responseFallback") or "").strip() or "accept"
+        for section, fallback in (("request", dns_request_fallback(dns)), ("response", response_fb)):
+            rules = dns.get(section + "Rules") or []
+            if section == "response" and not rules and fallback == "accept":
+                continue
+            out.append(f"        {section} {{")
+            for r in rules:
+                expr = (r.get("expr") or "").strip()
+                target = (r.get("target") or "").strip()
+                if not expr or not target:
+                    continue
                 if r.get("comment"):
                     out.append(f"            # {r['comment']}")
-                out.append(f"            {r['expr'].strip()} -> {r.get('target', 'googledns').strip()}")
-        out.append(f"            fallback: {dns.get('requestFallback') or 'googledns'}")
-        out.append("        }")
-        out.append("        response {")
-        for r in dns.get("responseRules") or []:
-            if r.get("enabled", True) and r.get("expr"):
-                if r.get("comment"):
-                    out.append(f"            # {r['comment']}")
-                out.append(f"            {r['expr'].strip()} -> {r.get('target', 'accept').strip()}")
-        out.append(f"            fallback: {dns.get('responseFallback') or 'accept'}")
-        out.append("        }")
+                prefix = "" if r.get("enabled", True) else "# [Disabled] "
+                out.append(f"            {prefix}{expr} -> {target}")
+            out.append(f"            fallback: {fallback}")
+            out.append("        }")
         out.append("    }")
     out.extend(["}", "", "group {"])
 
@@ -575,21 +591,21 @@ def render_config_dae(st: dict) -> str:
 def validate_syntax(cfg: str) -> list[str]:
     errs = []
     depth = 0
-    in_sq = False
-    esc = False
     for line_no, raw in enumerate(cfg.splitlines(), start=1):
+        quote = ""
+        esc = False
         for ch in raw:
             if esc:
                 esc = False
                 continue
-            if ch == "\\" and in_sq:
+            if ch == "\\" and quote:
                 esc = True
                 continue
-            if not in_sq and ch == "#":
+            if not quote and ch == "#":
                 break
-            if ch == "'":
-                in_sq = not in_sq
-            elif not in_sq:
+            if ch in "'\"" and (not quote or ch == quote):
+                quote = "" if quote else ch
+            elif not quote:
                 if ch == "{":
                     depth += 1
                 elif ch == "}":
@@ -597,9 +613,8 @@ def validate_syntax(cfg: str) -> list[str]:
                     if depth < 0:
                         errs.append(f"第 {line_no} 行存在多余的右花括号 '}}'")
                         depth = 0
-        if in_sq:
-            errs.append(f"第 {line_no} 行单引号未闭合")
-            in_sq = False
+        if quote:
+            errs.append(f"第 {line_no} 行引号未闭合")
     if depth != 0:
         errs.append(f"花括号层级未闭合（差值 {depth}）")
     if "routing" not in cfg:
@@ -689,19 +704,19 @@ def extract_top_blocks(src: str) -> dict[str, str]:
         i += 1
         body_start = i
         depth = 1
-        in_sq = False
+        quote = ""
         while i < n and depth > 0:
             ch = src[i]
-            if ch == "\\" and in_sq and i + 1 < n:
+            if ch == "\\" and quote and i + 1 < n:
                 i += 2
                 continue
-            if not in_sq and ch == "#":
+            if not quote and ch == "#":
                 while i < n and src[i] != "\n":
                     i += 1
                 continue
-            if ch == "'":
-                in_sq = not in_sq
-            elif not in_sq:
+            if ch in "'\"" and (not quote or ch == quote):
+                quote = "" if quote else ch
+            elif not quote:
                 if ch == "{":
                     depth += 1
                 elif ch == "}":
@@ -714,10 +729,20 @@ def extract_top_blocks(src: str) -> dict[str, str]:
     return blocks
 
 
+QUOTED_OR_COMMENT = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|#.*""")
+
+
+def strip_inline_comment(line: str) -> str:
+    for token in QUOTED_OR_COMMENT.finditer(line):
+        if token.group().startswith("#"):
+            return line[:token.start()].strip()
+    return line.strip()
+
+
 def parse_dns_dsl(raw: str) -> dict:
     body = (raw or "").strip()
     top = extract_top_blocks(body)
-    if "dns" in top and "upstream" not in top and "routing" not in top:
+    if "dns" in top:
         body = top["dns"].strip()
         top = extract_top_blocks(body)
 
@@ -734,8 +759,8 @@ def parse_dns_dsl(raw: str) -> dict:
     }
     depth = 0
     for line in body.splitlines():
-        trimmed = line.strip()
-        if not trimmed or trimmed.startswith("#"):
+        trimmed = strip_inline_comment(line)
+        if not trimmed:
             continue
         if depth == 0:
             if trimmed.startswith("bind:"):
@@ -747,7 +772,8 @@ def parse_dns_dsl(raw: str) -> dict:
                         dns_cfg["ipVersionPrefer"] = v
                 except ValueError:
                     pass
-        depth += trimmed.count("{") - trimmed.count("}")
+        structure = QUOTED_OR_COMMENT.sub("", trimmed)
+        depth += structure.count("{") - structure.count("}")
 
     if "upstream" in top:
         pending_note = ""
@@ -762,7 +788,9 @@ def parse_dns_dsl(raw: str) -> dict:
             if ":" in t:
                 k, v = t.split(":", 1)
                 tag = sanitize_ident(k.strip())
-                url_val = v.split("#", 1)[0].strip().strip("'\"")
+                url_val = strip_inline_comment(v)
+                if len(url_val) >= 2 and url_val[0] in "'\"" and url_val[0] == url_val[-1]:
+                    url_val = url_val[1:-1].replace("\\" + url_val[0], url_val[0]).replace("\\\\", "\\")
                 if tag and url_val:
                     dns_cfg["upstreams"].append({"tag": tag, "url": url_val, "note": pending_note})
                 pending_note = ""
@@ -809,7 +837,7 @@ def parse_dns_dsl(raw: str) -> dict:
     if "routing" in top:
         rt_blocks = extract_top_blocks(top["routing"])
         if "request" in rt_blocks:
-            reqs, req_fb = _parse_dns_rules(rt_blocks["request"], "dns-req", dns_cfg["upstreams"][0]["tag"] if dns_cfg["upstreams"] else "alidns")
+            reqs, req_fb = _parse_dns_rules(rt_blocks["request"], "dns-req", dns_request_fallback(dns_cfg))
             dns_cfg["requestRules"] = reqs
             dns_cfg["requestFallback"] = req_fb
         if "response" in rt_blocks:
@@ -821,7 +849,7 @@ def parse_dns_dsl(raw: str) -> dict:
         dns_cfg["mode"] = "dsl"
         return dns_cfg
     if not dns_cfg["requestFallback"]:
-        dns_cfg["requestFallback"] = dns_cfg["upstreams"][0]["tag"]
+        dns_cfg["requestFallback"] = dns_request_fallback(dns_cfg)
     return dns_cfg
 
 
@@ -1093,6 +1121,31 @@ def parse_subscription_any(raw: str, sub_id: str, sub_tag: str, exclude_re_str: 
     return _flt(nodes), fmt
 
 
+def replace_subscription_nodes(existing: list[dict], fresh: list[dict], sub_id: str) -> list[dict]:
+    """Match repeated URIs in order and reuse the subscription's slots like the Go server."""
+    prior = defaultdict(deque)
+    for node in existing:
+        if node.get("subId") == sub_id:
+            prior[node.get("uri")].append(node)
+    for node in fresh:
+        matches = prior.get(node.get("uri"))
+        if matches:
+            old = matches.popleft()
+            for key in ("id", "tag", "enabled", "latencyMs", "alive", "checkedAt"):
+                if key in old:
+                    node[key] = old[key]
+
+    merged = []
+    pending = iter(fresh)
+    for node in existing:
+        if node.get("subId") == sub_id:
+            node = next(pending, None)
+        if node is not None:
+            merged.append(node)
+    merged.extend(pending)
+    return merged
+
+
 def preview_probe(node: dict) -> dict:
     return {"id": node["id"], "method": "", "status": "unsupported", "alive": False,
             "latencyMs": 0, "checkedAt": now_iso(), "error": "Python 预览未连接 dae 测速器"}
@@ -1181,7 +1234,7 @@ class AppContext:
             return {
                 "running": self.running,
                 "coreInstalled": True,
-                "mockMode": platform.system().lower() != "linux" or shutil.which("dae") is None,
+                "mockMode": True,
                 "pid": os.getpid() if self.running else 0,
                 "uptimeSeconds": uptime,
                 "uploadBps": up,
@@ -1203,7 +1256,7 @@ class AppContext:
             "os": sys_os,
             "arch": arch,
             "kernel": kern,
-            "mockMode": sys_os != "linux",
+            "mockMode": True,
             "readyForDae": True,
             "daeBinaryFound": shutil.which("dae") is not None,
             "daeVersion": "dae v0.9.0 (Mock Preview Engine)",
@@ -1211,10 +1264,10 @@ class AppContext:
                 {
                     "id": "os-mode",
                     "title": "运行环境与守护引擎",
-                    "status": "info" if sys_os != "linux" else "pass",
-                    "current": f"{sys_os}/{arch} ({'本地模拟预览引擎' if sys_os != 'linux' else 'Linux Native'})",
+                    "status": "info",
+                    "current": f"{sys_os}/{arch} (本地模拟预览引擎)",
                     "requirement": "生产环境需 Linux >= 5.17 开启 eBPF & BTF",
-                    "remediation": "当前支持全量可视化编排、多格式订阅转换、config.dae 双向编译与真实 TCP 节点延迟测速。",
+                    "remediation": "本地预览支持配置编辑与订阅转换。测速和终端监测需要连接实际运行的 dae。",
                 },
                 {
                     "id": "btf",
@@ -1310,7 +1363,7 @@ class DaeStudioHandler(SimpleHTTPRequestHandler):
                 200,
                 {
                     "state": st,
-                    "panelVersion": "v2.0.0",
+                    "panelVersion": PANEL_VERSION,
                     "updateRepo": st.get("updateRepo") or os.environ.get("DAED_NEXT_REPO", ""),
                     "geoDataStatus": geo_status,
                     "configDae": render_config_dae(st),
@@ -1343,9 +1396,29 @@ class DaeStudioHandler(SimpleHTTPRequestHandler):
             if q.get("repo"):
                 repo = q["repo"][0].strip()
             if not repo:
-                self._send_json(400, {"error": "请先填写面板 GitHub 仓库地址（格式：owner/repo）", "current": "v2.0.0", "needRepoConfig": True})
+                self._send_json(400, {"error": "请先填写面板 GitHub 仓库地址（格式：owner/repo）", "current": PANEL_VERSION, "needRepoConfig": True})
                 return
-            self._send_json(200, {"current": "v2.0.0", "latest": "v2.0.0", "repo": repo, "url": f"https://github.com/{repo}/releases", "available": False, "installable": False})
+            self._send_json(200, {"current": PANEL_VERSION, "latest": PANEL_VERSION, "repo": repo, "url": f"https://github.com/{repo}/releases", "available": False, "installable": False})
+            return
+        if path == "/api/v1/rulesets":
+            if not self._check_auth():
+                return
+            with self.ctx.lock:
+                rulesets = list(self.ctx.state.get("ruleSets") or [])
+            self._send_json(200, {"ok": True, "ruleSets": rulesets, "files": [], "readOnly": True,
+                                  "warning": "本地预览仅支持查看规则集。"})
+            return
+        if path == "/api/v1/clients":
+            if not self._check_auth():
+                return
+            self._send_json(200, {"ok": True, "clients": [], "routeTelemetry": "no_log",
+                                  "warning": "本地预览未连接路由器，无法读取终端设备和连接记录。"})
+            return
+        if path == "/api/v1/connectivity":
+            if not self._check_auth():
+                return
+            self._send_json(200, {"ok": True, "targets": [],
+                                  "warning": "本地预览未连接路由器，无法实测网络连通性。"})
             return
         if path == "/api/v1/stats":
             if not self._check_auth():
@@ -1379,6 +1452,10 @@ class DaeStudioHandler(SimpleHTTPRequestHandler):
             return
 
         if not self._check_auth():
+            return
+
+        if path in ("/api/v1/rulesets/save", "/api/v1/rulesets/update", "/api/v1/rulesets/delete"):
+            self._send_json(200, {"ok": False, "error": "本地预览仅支持查看规则集，请使用正式版管理远程规则集。"})
             return
 
         if path == "/api/v1/auth/update":
@@ -1569,7 +1646,7 @@ class DaeStudioHandler(SimpleHTTPRequestHandler):
                         break
                 if not replaced:
                     subs.append(sub_obj)
-                self.ctx.state["nodes"] = [n for n in (self.ctx.state.get("nodes") or []) if n.get("subId") != sub_id] + nodes
+                self.ctx.state["nodes"] = replace_subscription_nodes(self.ctx.state.get("nodes") or [], nodes, sub_id)
                 self.ctx._save_unlocked(self.ctx.state)
                 self.ctx.log("info", f"订阅 {sub_obj['name']} 解析成功：识别格式 {fmt}，导入 {len(nodes)} 个节点")
                 st_copy = json.loads(json.dumps(self.ctx.state))

@@ -36,15 +36,18 @@ async function copyReferences(set) {
 
 export function mountRuleSets(root, {openModal, closeModal, changed}) {
   let files = [];
+  let readOnly = false;
+  let notice = "";
   function draw() {
     const list = store.state.ruleSets || [];
     root.innerHTML = `<header class="panel-head"><h2>远程规则集（自动转本地 .dat）</h2>
       <div class="toolbar"><button class="btn btn-sm" data-action="add">新增规则集</button>
       <button class="btn btn-sm" data-action="all" ${list.some(s=>s.enabled)?"":"disabled"}>全部更新</button></div></header>
-      <div class="panel-pad">${list.length ? list.map(row).join("") : '<p class="text-muted">尚未添加远程规则集</p>'}
+      <div class="panel-pad">${notice ? `<p class="panel-desc" role="status">${esc(notice)}</p>` : ""}${list.length ? list.map(row).join("") : '<p class="text-muted">尚未添加远程规则集</p>'}
       <small class="text-muted">${files.map(f=>`${esc(f.name)} · ${f.exists?formatBytes(f.sizeBytes):"未生成"}`).join("　")}</small></div>`;
     root.toggleAttribute("inert", busy);
     root.setAttribute("aria-busy", String(busy));
+    if (readOnly) root.querySelectorAll('button:not([data-action="copy"]):not([data-action="insert"])').forEach(b => b.disabled = true);
     if (busy) root.querySelectorAll("button").forEach(b=>b.disabled=true);
     function row(s,i) {
       const usable = s.enabled && (s.domainCount || s.ipCount);
@@ -68,6 +71,8 @@ export function mountRuleSets(root, {openModal, closeModal, changed}) {
     if (!data.ok) throw new Error(data.error);
     store.state.ruleSets = data.ruleSets;
     files = data.files;
+    readOnly = !!data.readOnly;
+    notice = data.warning || "";
     draw();
   }
 
