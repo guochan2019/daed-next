@@ -3,8 +3,8 @@
 本仓库是 [DaeStudio](https://github.com/skylink9119/DaeStudio)（MIT）的下游构建。
 
 - 当前上游基线：`v2.1.2`
-- 当前下游版本：`v2.2.0`
-- 本次同步：上游 `v2.1.2` → 下游 `v2.2.0`
+- 当前下游版本：`v2.2.1`
+- 当前基线：上游 `v2.1.2`；下游 `v2.2.0` 为同步基线，`v2.2.1` 为补丁发布
 - 上游 remote：`https://github.com/skylink9119/DaeStudio.git`
 
 所有补丁都必须记录在这里。同步上游时按本表逐项保留，禁止整文件接受上游。
@@ -21,18 +21,19 @@
 | D6 | 终端设备表格固定按 IP 升序，不随实时速率/连接数跳动 | `web/js/clients.js`、`web/js/store.js` | `node --test tests/clients.test.mjs` |
 | D7 | **已退休**：上游 v2.1.2 新概览将实时指标卡放在连通性条上方，不再保留下移布局 | `web/js/app.js` | 不适用 |
 | D8 | LXC 下终端告警不提示 `无法读取 nf_conntrack` | `internal/daemon/clients.go` | `/api/v1/clients` 文案 |
+| D9 | LXC 下概览分组流量使用 dae native `/api/v1/runtime/outbounds` 的 outbound 累计字节差分，不依赖 `nf_conntrack`；前端优先 `outboundTraffic`，回退 `endpointTraffic` | `internal/daemon/outbound_traffic.go`、`internal/daemon/manager.go`、`web/js/app.js` | 新增 outbound tracker 单测；50.3 `/api/v1/stats` 的 `outboundTraffic`；概览分组卡片非零流量 |
 
 ## 版本规则
 
 - 下游版本独立编排，不与上游 tag 同名。
-- 上游 `v2.1.2` → 下游 `v2.2.0`。
+- 上游 `v2.1.2` → 下游基线 `v2.2.0`；当前补丁版 `v2.2.1`。
 - 上游版本只记录在 README / 本文件的映射表中。
 - 每次发布同步更新：`Makefile VERSION`、`README.md` 版本映射、`docs/UPSTREAM.md` 映射表、`web/index.html` 的静态兜底版本、`internal/daemon/panel_update.go` 的默认版本。
 
 ## 同步冲突处理
 
 - 上游普通业务改动：接受上游。
-- 本表现存 D1-D6、D8 涉及文件：保留本表行为，再吸收上游必要结构变化；D7 已退休。
+- 本表现存 D1-D6、D8、D9 涉及文件：保留本表行为，再吸收上游必要结构变化；D7 已退休。
 - 禁止 `git checkout --theirs <file>` 或 `git checkout --ours <file>` 整文件覆盖。
 - 遇到上游删除我们的文件（如 `docs/UPSTREAM.md`）：保留本仓库版本。
 - `internal/prober/entry.go` 是最高风险文件：上游版本本身不含 D1/D2；合并时必须保留本仓库实现，禁止整文件接受上游。

@@ -124,7 +124,7 @@ async function loadBootstrap() {
       const result = cached.get(node.id);
       if (result) measurements.set(node.id, { ...result, uri: node.uri });
     }
-    store.panelVersion = data.panelVersion || store.panelVersion || "v2.2.0";
+    store.panelVersion = data.panelVersion || store.panelVersion || "v2.2.1";
     store.updateRepo = data.updateRepo ?? store.state?.updateRepo ?? "";
     store.geoDataStatus = data.geoDataStatus || store.geoDataStatus;
     store.configDae = data.configDae || "";
@@ -674,18 +674,31 @@ function getPinnedEndpointsOfOtherGroups(groups, selfIdx, enabledNodes) {
   return pinnedKeys;
 }
 
+function outboundGroupTraffic(grp) {
+  const item = store.stats?.outboundTraffic?.[grp.name];
+  if (!item) return null;
+  return {
+    downloadBps: item.downloadBps || 0,
+    uploadBps: item.uploadBps || 0,
+    totalDownload: item.totalDownload || 0,
+    totalUpload: item.totalUpload || 0,
+    activeConns: item.activeConns || 0,
+  };
+}
+
 function computeGroupTraffic(grp, gIdx, candidates, pinned, isAuto, enabledNodes) {
   const epMap = store.stats?.endpointTraffic || {};
+  const outbound = outboundGroupTraffic(grp);
   if (!isAuto) {
     const activeNode = pinned || candidates[grp.fixedIndex || 0];
     const ep = nodeEndpointKey(activeNode);
     const item = (ep && epMap[ep]) || null;
     return {
-      downloadBps: item?.downloadBps || 0,
-      uploadBps: item?.uploadBps || 0,
-      totalDownload: item?.totalDownload || 0,
-      totalUpload: item?.totalUpload || 0,
-      activeConns: item?.activeConns || 0,
+      downloadBps: outbound?.downloadBps ?? item?.downloadBps ?? 0,
+      uploadBps: outbound?.uploadBps ?? item?.uploadBps ?? 0,
+      totalDownload: outbound?.totalDownload ?? item?.totalDownload ?? 0,
+      totalUpload: outbound?.totalUpload ?? item?.totalUpload ?? 0,
+      activeConns: outbound?.activeConns ?? item?.activeConns ?? 0,
       topNode: activeNode || null,
     };
   }
@@ -716,6 +729,12 @@ function computeGroupTraffic(grp, gIdx, candidates, pinned, isAuto, enabledNodes
       topRate = rate;
       topNode = n;
     }
+  }
+  if (outbound) {
+    return {
+      ...outbound,
+      topNode,
+    };
   }
   return { downloadBps, uploadBps, totalDownload, totalUpload, activeConns, topNode };
 }
@@ -3712,9 +3731,9 @@ function renderSysLogs(container) {
           <div>
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="panel-title">DaeStudio 面板更新</span>
-              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.2.0")}</span>
+              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.2.1")}</span>
             </div>
-            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.2.0")} · 支持在线检测与 SHA-256 校验升级</div>
+            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.2.1")} · 支持在线检测与 SHA-256 校验升级</div>
           </div>
           <div class="toolbar">
             <a id="panel-release-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">发行说明</a>

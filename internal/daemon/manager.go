@@ -47,6 +47,7 @@ type RuntimeStats struct {
 	ConfigPath      string                     `json:"configPath"`
 	LastReloadedAt  string                     `json:"lastReloadedAt"`
 	EndpointTraffic map[string]EndpointTraffic `json:"endpointTraffic,omitempty"`
+	OutboundTraffic map[string]OutboundTraffic `json:"outboundTraffic,omitempty"`
 }
 
 // Manager supervises the dae kernel process (integrating natively with OpenWrt procd /etc/init.d/dae or systemd).
@@ -75,6 +76,7 @@ type Manager struct {
 	totalTx         int64
 	tickSeq         int64
 	traffic         *nodeTrafficTracker
+	outboundTraffic *outboundTrafficTracker
 	coreMu          sync.Mutex
 	coreInstalling  bool
 	coreInstallStep string
@@ -93,11 +95,12 @@ func NewManager(daeBin, configPath string, forceMock bool) *Manager {
 		trimmedBin = "dae"
 	}
 	m := &Manager{
-		daeBin:     trimmedBin,
-		configPath: configPath,
-		mockMode:   isMock,
-		maxLogs:    400,
-		traffic:    newNodeTrafficTracker(),
+		daeBin:          trimmedBin,
+		configPath:      configPath,
+		mockMode:        isMock,
+		maxLogs:         400,
+		traffic:         newNodeTrafficTracker(),
+		outboundTraffic: newOutboundTrafficTracker(),
 	}
 	if isMock {
 		m.running = true
@@ -766,6 +769,10 @@ func (m *Manager) Stats() RuntimeStats {
 	if m.traffic != nil {
 		epTraffic = m.traffic.Sample(running, mockMode, tickSeq)
 	}
+	var outTraffic map[string]OutboundTraffic
+	if m.outboundTraffic != nil {
+		outTraffic = m.outboundTraffic.Sample(running, mockMode)
+	}
 
 	return RuntimeStats{
 		Running:         running,
@@ -784,6 +791,7 @@ func (m *Manager) Stats() RuntimeStats {
 		ConfigPath:      cfgPath,
 		LastReloadedAt:  lastReloaded,
 		EndpointTraffic: epTraffic,
+		OutboundTraffic: outTraffic,
 	}
 }
 
