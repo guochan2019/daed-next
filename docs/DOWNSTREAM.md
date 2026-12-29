@@ -2,9 +2,9 @@
 
 本仓库是 [DaeStudio](https://github.com/skylink9119/DaeStudio)（MIT）的下游构建。
 
-- 当前上游基线：`v2.1.0`
-- 当前下游版本：`v2.1.2`
-- 本次同步：上游 `v2.1.0` → 下游 `v2.1.2`
+- 当前上游基线：`v2.1.2`
+- 当前下游版本：`v2.2.0`
+- 本次同步：上游 `v2.1.2` → 下游 `v2.2.0`
 - 上游 remote：`https://github.com/skylink9119/DaeStudio.git`
 
 所有补丁都必须记录在这里。同步上游时按本表逐项保留，禁止整文件接受上游。
@@ -19,25 +19,25 @@
 | D4 | dae native HTTP probe 必须显式设置 `DAESTUDIO_DAE_API_ADDR`，默认仍走 TCP 入口测速 | `internal/prober/native.go`、`internal/prober/prober.go` | `TestNativeProbeRequiresExplicitAddress`；`/api/v1/nodes/probe` 方法应为 `tcp/tls` |
 | D5 | dae 文件日志、日志时间戳、`--logfile-maxbackups`；新建 unit 与安装包保持同一参数 | `internal/daemon/manager.go`、`scripts/install.sh`、`scripts/build_packages.py` | `dpkg-deb -e` 检查 postinst；`recentConns[].time` 非空 |
 | D6 | 终端设备表格固定按 IP 升序，不随实时速率/连接数跳动 | `web/js/clients.js`、`web/js/store.js` | `node --test tests/clients.test.mjs` |
-| D7 | 概览页运行时指标行保持现有布局 | `web/js/app.js` | `-mock` 页面 DOM/截图 |
+| D7 | **已退休**：上游 v2.1.2 新概览将实时指标卡放在连通性条上方，不再保留下移布局 | `web/js/app.js` | 不适用 |
 | D8 | LXC 下终端告警不提示 `无法读取 nf_conntrack` | `internal/daemon/clients.go` | `/api/v1/clients` 文案 |
 
 ## 版本规则
 
-- 主版本/次版本跟随上游；下游补丁号独立递增。
-- 上游 `v2.1.0` → 首个下游版本为 `v2.1.1`。
-- 不直接使用上游同名 tag，避免本地/远端 tag 冲突。
+- 下游版本独立编排，不与上游 tag 同名。
+- 上游 `v2.1.2` → 下游 `v2.2.0`。
+- 上游版本只记录在 README / 本文件的映射表中。
 - 每次发布同步更新：`Makefile VERSION`、`README.md` 版本映射、`docs/UPSTREAM.md` 映射表、`web/index.html` 的静态兜底版本、`internal/daemon/panel_update.go` 的默认版本。
 
 ## 同步冲突处理
 
 - 上游普通业务改动：接受上游。
-- 本表 D1-D8 涉及文件：保留本表行为，再吸收上游必要结构变化。
+- 本表现存 D1-D6、D8 涉及文件：保留本表行为，再吸收上游必要结构变化；D7 已退休。
 - 禁止 `git checkout --theirs <file>` 或 `git checkout --ours <file>` 整文件覆盖。
 - 遇到上游删除我们的文件（如 `docs/UPSTREAM.md`）：保留本仓库版本。
 - `internal/prober/entry.go` 是最高风险文件：上游版本本身不含 D1/D2；合并时必须保留本仓库实现，禁止整文件接受上游。
 - `scripts/build_packages.py`：保留上游版本号变更与我们的 logfile 参数，二者同时存在。
-- `web/js/app.js`、`web/js/store.js`：合并上游草稿保护/节点懒加载，同时保留 D6/D7。
+- `web/js/store.js`：保留 D6；`web/js/app.js` 使用上游 v2.1.2 新概览布局（D7 已退休）。
 - `.github/workflows/release.yml`：保留下游精简流水线，不照搬上游 Docker/APK/offline 构建；只补必要测试。
 
 ## 同步前检查
@@ -45,9 +45,9 @@
 ```bash
 git status --short
 git fetch upstream --no-tags
-git fetch upstream refs/tags/v2.1.0:refs/remotes/upstream/tag-v2.1.0
-git switch -c sync/upstream-v2.1.0 main
-git merge --no-ff upstream/tag-v2.1.0
+git fetch upstream refs/tags/v2.1.2:refs/remotes/upstream/tag-v2.1.2
+git switch -c sync/upstream-v2.1.2 main
+git merge --no-ff upstream/tag-v2.1.2
 ```
 
 ## 同步后验收
@@ -55,8 +55,7 @@ git merge --no-ff upstream/tag-v2.1.0
 ```bash
 go test -race ./...
 go vet ./...
-node --test tests/clients.test.mjs
-node --test tests/store.test.mjs
+node --test tests/clients.test.mjs tests/store.test.mjs tests/dns.test.mjs tests/routing.test.mjs
 ```
 
 另需确认：
@@ -65,5 +64,4 @@ node --test tests/store.test.mjs
 - D3/D4：终端统计正常，native probe 默认不启用
 - D5：deb postinst 含 logfile 参数，最近连接时间非空
 - D6：终端设备按 IP 排序
-- D7：概览页指标行位置未变
 - D8：LXC 告警不含 `无法读取 nf_conntrack`

@@ -1,11 +1,91 @@
 package compiler
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
 	"daed-next/internal/model"
 )
+
+func TestManagedConfigRoundTrip(t *testing.T) {
+	for _, mode := range []string{"cn_direct_block_foreign_aaaa", "ipv4_only", "direct_all"} {
+		t.Run(mode, func(t *testing.T) {
+			p := &UCIPolicy{Mode: mode}
+			st := model.ProductionDefaults()
+			st.IPv6Mode = mode
+			for _, withNodes := range []bool{false, true} {
+				if withNodes {
+					st.Nodes = []model.Node{{ID: "one", Tag: "one", Enabled: true, URI: "trojan://test@192.0.2.1:443#one"}}
+				}
+				config := strings.Replace(p.Render(st), "log_level: warn", "log_level: info", 1)
+				got, err := ParseConfigDAE(config, st)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Global.LogLevel != "info" || !reflect.DeepEqual(got.DNS, st.DNS) || !reflect.DeepEqual(got.Routing, st.Routing) {
+					t.Fatalf("with nodes = %v: editing log level changed the stored DNS or routing template", withNodes)
+				}
+				rendered := p.Render(got)
+				if strings.Count(rendered, ipv6Direct) != 1 || strings.Count(rendered, aaaaRule) != strings.Count(config, aaaaRule) {
+					t.Fatal("managed rules duplicated on reimport")
+				}
+			}
+		})
+	}
+}
+
+func TestManagedPlaceholderBeforePolicyLoad(t *testing.T) {
+	st := model.ProductionDefaults()
+	p := &UCIPolicy{Mode: "cn_direct_block_foreign_aaaa"}
+	cfg := p.Render(st)
+	got, err := ParseConfigDAE(strings.Replace(cfg, st.DNS.Bind, "127.0.0.1:15354", 1), st)
+	if err != nil || got.DNS.Bind != "127.0.0.1:15354" || len(got.DNS.Upstreams) != len(st.DNS.Upstreams) ||
+		!reflect.DeepEqual(got.Routing, st.Routing) {
+		t.Fatalf("editing a placeholder bind lost the stored template: %v", err)
+	}
+	const custom = "udp://192.0.2.2:53"
+	got, err = ParseConfigDAE(strings.Replace(cfg, "udp://223.5.5.5:53", custom, 1), st)
+	if err != nil || len(got.DNS.Upstreams) != 1 || got.DNS.Upstreams[0].URL != custom {
+		t.Fatalf("discarded an explicitly edited upstream: %v", err)
+	}
+}
+
+func TestManagedConfigPreservesExplicitRules(t *testing.T) {
+	st := model.DefaultState()
+	st.IPv6Mode = "cn_direct_block_foreign_aaaa"
+	p := &UCIPolicy{Mode: st.IPv6Mode}
+	cfg := strings.Replace(p.Render(st), aaaaRule, aaaaRule+"\n            # custom DNS\n            "+aaaaRule, 1)
+	cfg = strings.Replace(cfg, ipv6Direct, "# custom route\n    "+ipv6Direct+"\n    "+ipv6Direct, 1)
+	got, err := ParseConfigDAE(cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Proxy = true
+	out := p.Render(got)
+	if strings.Count(out, aaaaRule) != 1 || strings.Count(out, ipv6Direct) != 1 ||
+		!strings.Contains(out, "# custom DNS") || !strings.Contains(out, "# custom route") {
+		t.Fatal("policy rules leaked into state or explicit user rules were discarded")
+	}
+	// A standalone import carries no evidence of managed rules.
+	raw := `dns {
+    upstream { local: 'udp://192.0.2.1:53' }
+    routing {
+        request {
+            ` + aaaaRule + `
+            fallback: local
+        }
+    }
+}
+routing {
+    ` + ipv6Direct + `
+    fallback: direct
+}`
+	got, err = ParseConfigDAE(raw, st)
+	if err != nil || len(got.DNS.RequestRules) != 1 || len(got.Routing.Rules) != 1 {
+		t.Fatalf("lost explicit user rules on standalone import: %v", err)
+	}
+}
 
 func TestIPv6BypassChecksAddressFamily(t *testing.T) {
 	st := model.DefaultState()
@@ -100,5 +180,28 @@ func TestNodeAliasNamesFollowEnabledOrder(t *testing.T) {
 	names := NodeAliasNames(st)
 	if len(names) != 2 || names["hk"] != "香港" || names["hk_2"] != "hk" {
 		t.Fatal(names)
+	}
+}
+
+func TestFallbackEditDoesNotMoveUserIPv6RulesOrStackGuards(t *testing.T) {
+	st := model.DefaultState()
+	st.IPv6Mode = "direct_all"
+	st.Routing = model.RoutingConfig{Mode: "visual", Fallback: "proxy", Rules: []model.RoutingRule{
+		{Enabled: true, RawExpr: "ipversion(6)", Outbound: "direct"},
+		{Enabled: true, RawExpr: "domain(full:example.test)", Outbound: "proxy"},
+		{Enabled: true, RawExpr: "domain(full:example.test)", Outbound: "block"},
+		{Enabled: true, RawExpr: "ipversion(4) && domain(full:own.test)", Outbound: "proxy"},
+	}}
+	p := &UCIPolicy{Mode: st.IPv6Mode}
+	edited := strings.Replace(p.Render(st), "fallback: proxy", "fallback: direct", 1)
+	got, err := ParseConfigDAE(edited, st)
+	if err != nil || got.Routing.Fallback != "direct" || p.Render(got) != edited {
+		t.Fatalf("a fallback edit changed managed rule order or guards: %v\n%s", err, p.Render(got))
+	}
+	p.Proxy = true
+	out := p.Render(got)
+	if !strings.Contains(out, "\n    "+ipv6Direct+"\n    domain(full:example.test) -> proxy") ||
+		!strings.Contains(out, "ipversion(4) && domain(full:own.test) -> proxy") {
+		t.Fatal("explicit rule lost or automatic guard persisted")
 	}
 }

@@ -29,7 +29,7 @@ jobs:
         run: |
           go test -race ./...
           go vet ./...
-          node --test tests/clients.test.mjs tests/store.test.mjs
+          node --test tests/clients.test.mjs tests/store.test.mjs tests/dns.test.mjs tests/routing.test.mjs
 
       - name: Cross-compile binaries & package installers
         env:

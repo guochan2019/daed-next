@@ -80,7 +80,7 @@ export function renderNodeCards(root, nodes, probeBadge, bindActions) {
       E("div", {class:"nd-line"}, [
         E("label", {class:"toggle"}, [check, E("span", {class:"toggle-slider"})]),
         E("strong", {class:"nd-name", title:name + " · " + node.tag}, [name]),
-        E("span", {class:"tag tag-primary"}, [(node.protocol || "").toUpperCase()]),
+        E("span", {class:"tag tag-primary proto-" + String(node.protocol || "").toLowerCase().replace(/[^a-z0-9]/g, "")}, [(node.protocol || "").toUpperCase()]),
         latency
       ]),
       E("div", {class:"nd-line nd-meta"}, [

@@ -260,6 +260,92 @@ proxies:
         geo_upd = self._api("/api/v1/geodata/update", {"target": "all"})
         self.assertTrue(geo_upd["ok"])
 
+    def test_06_preview_read_only_endpoints(self):
+        boot = self._api("/api/v1/bootstrap")
+        update = self._api("/api/v1/panel/update?repo=example/preview")
+        self.assertTrue(boot["stats"]["mockMode"])
+        self.assertEqual(boot["panelVersion"], update["current"])
+        self.assertIn(boot["panelVersion"].encode(), self._raw_get("/")[1])
+        for key, path in [("clients", "clients"), ("targets", "connectivity"), ("ruleSets", "rulesets")]:
+            data = self._api("/api/v1/" + path)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data[key], [])
+            self.assertIn("预览", data["warning"])
+        for action in ("save", "update", "delete"):
+            data = self._api("/api/v1/rulesets/" + action, {"id": "example"})
+            self.assertFalse(data["ok"])
+            self.assertIn("预览", data["error"])
+        sets = self._api("/api/v1/rulesets")
+        self.assertEqual(sets["ruleSets"], [])
+        self.assertEqual(sets["files"], [])
+
+    def test_07_refresh_preserves_node_slots_and_repeated_uris(self):
+        original = self._api("/api/v1/bootstrap")["state"]
+        self.addCleanup(self._api, "/api/v1/state", {"state": original})
+        state = srv.default_state()
+        first, second, manual = state["nodes"][0], state["nodes"][1], state["nodes"][-1]
+        second.update(uri=first["uri"], enabled=False)
+        state["nodes"] = [first, manual, second]
+        self.assertTrue(self._api("/api/v1/state", {"state": state})["ok"])
+
+        def refresh(uris):
+            result = self._api("/api/v1/subscriptions/parse", {
+                "id": first["subId"], "tag": first["subTag"], "rawContent": "\n".join(uris),
+            })
+            self.assertTrue(result["ok"])
+            return result["state"]["nodes"]
+
+        nodes = refresh([first["uri"], second["uri"], "trojan://demo@127.0.0.1:443#Extra"])
+        self.assertEqual([n["id"] for n in nodes[:3]], [first["id"], manual["id"], second["id"]])
+        self.assertEqual(nodes[1], manual)
+        self.assertFalse(nodes[2]["enabled"])
+        self.assertEqual(nodes[2]["tag"], second["tag"])
+        self.assertEqual(nodes[3]["name"], "Extra")
+        shrunk = refresh([first["uri"]])
+        self.assertEqual([n["id"] for n in shrunk], [first["id"], manual["id"]])
+
+    def test_08_dns_visual_round_trip(self):
+        state = srv.default_state()
+        dns = state["dns"]
+        dns.update(bind="127.0.0.1:15353", ipVersionPrefer=6, requestFallback="")
+        for key in ("requestRules", "responseRules"):
+            dns[key][0]["enabled"] = False
+        cfg = self._api("/api/v1/config/render", {"state": state})["configDae"]
+        body = srv.extract_top_blocks(cfg)["dns"]
+        self.assertEqual(body.count("# [Disabled]"), 2)
+        parsed = self._api("/api/v1/dns/parse-dsl", {"dsl": body})["dns"]
+        self.assertEqual(parsed["bind"], dns["bind"])
+        self.assertEqual(parsed["ipVersionPrefer"], 6)
+        self.assertEqual(parsed["requestFallback"], dns["upstreams"][-1]["tag"])
+        for key in ("requestRules", "responseRules"):
+            self.assertEqual(parsed[key], dns[key])
+
+        empty = srv.extract_top_blocks(srv.render_config_dae({"dns": {}}))["dns"]
+        self.assertIn("fallback: asis", empty)
+        self.assertNotIn("response {", empty)
+
+    def test_09_dns_wrapped_dsl_and_quoted_fragments(self):
+        raw = """
+        dns {
+          upstream {
+            first: 'https://example.test/dns-query#a' # primary
+            last: "https://example.test/dns-query#b" # secondary
+          }
+          bind: '127.0.0.1:5353' # local
+          ipversion_prefer: 4 # prefer IPv4
+          routing { request { fallback: last } }
+        }
+        """
+        cfg = srv.render_config_dae({"dns": {"mode": "dsl", "rawDsl": raw}})
+        self.assertEqual(srv.validate_syntax(cfg), [])
+        self.assertEqual(cfg.count("dns {"), 1)
+        parsed = srv.parse_dns_dsl(cfg)
+        self.assertEqual(parsed["bind"], "127.0.0.1:5353")
+        self.assertEqual(parsed["ipVersionPrefer"], 4)
+        self.assertEqual([u["url"] for u in parsed["upstreams"]], [
+            "https://example.test/dns-query#a", "https://example.test/dns-query#b",
+        ])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

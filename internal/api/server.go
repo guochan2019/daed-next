@@ -1602,13 +1602,7 @@ func (s *Server) handleSubParse(w http.ResponseWriter, r *http.Request) {
 		candidate.Subscriptions = append(candidate.Subscriptions, subObj)
 	}
 
-	var keptNodes []model.Node
-	for _, n := range candidate.Nodes {
-		if n.SubID != subID {
-			keptNodes = append(keptNodes, n)
-		}
-	}
-	candidate.Nodes = append(keptNodes, preserveNodeIDs(candidate.Nodes, nodes, subID)...)
+	candidate.Nodes = replaceSubscriptionNodes(candidate.Nodes, nodes, subID)
 	// A refresh can reorder nodes, but may not invalidate an active pin.
 	if found && s.validateOutbounds(previous) == nil {
 		if err := s.validateOutbounds(candidate); err != nil {
@@ -2131,6 +2125,22 @@ func preserveNodeIDs(existing, fresh []model.Node, subID string) []model.Node {
 	return fresh
 }
 
+// Reuse the subscription's slots so an unchanged refresh cannot move a
+// fixed-index selection. Append any additional nodes after the existing pool.
+func replaceSubscriptionNodes(existing, fresh []model.Node, subID string) []model.Node {
+	fresh = preserveNodeIDs(existing, fresh, subID)
+	merged := make([]model.Node, 0, len(existing))
+	for _, n := range existing {
+		if n.SubID != subID {
+			merged = append(merged, n)
+		} else if len(fresh) > 0 {
+			merged = append(merged, fresh[0])
+			fresh = fresh[1:]
+		}
+	}
+	return append(merged, fresh...)
+}
+
 func (s *Server) runSubscriptionScheduler() {
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
@@ -2193,10 +2203,17 @@ func (s *Server) refreshSingleSubBackground(sub model.Subscription) bool {
 	s.mu.RLock()
 	candidate := s.state.Clone()
 	s.mu.RUnlock()
+	beforeConfig := s.renderConfig(candidate)
 	found := false
 	for i, existing := range candidate.Subscriptions {
 		if existing.ID != sub.ID || !existing.Enabled || strings.TrimSpace(existing.URL) != strings.TrimSpace(sub.URL) {
 			continue
+		}
+		// The fetch ran outside changeMu. Discard a stale response if a manual
+		// refresh won the race or the user changed the schedule or client.
+		if existing.AutoUpdateHours <= 0 || existing.AutoUpdateHours != sub.AutoUpdateHours ||
+			existing.UpdatedAt != sub.UpdatedAt || existing.UserAgent != sub.UserAgent {
+			return false
 		}
 		if existing.Tag != sub.Tag || existing.ExcludeKeywords != sub.ExcludeKeywords {
 			reparsed, reformat, rerr := parseFetchedBody(raw, existing.ID, existing.Tag, existing.ExcludeKeywords, true)
@@ -2220,23 +2237,28 @@ func (s *Server) refreshSingleSubBackground(sub model.Subscription) bool {
 	if !found {
 		return false
 	}
-	var kept []model.Node
-	for _, n := range candidate.Nodes {
-		if n.SubID != sub.ID {
-			kept = append(kept, n)
-		}
-	}
-	candidate.Nodes = append(kept, preserveNodeIDs(candidate.Nodes, nodes, sub.ID)...)
+	candidate.Nodes = replaceSubscriptionNodes(candidate.Nodes, nodes, sub.ID)
 	if s.validateOutbounds(candidate) != nil {
 		return false
 	}
-	oldConfig, readErr := os.ReadFile(s.mgr.ConfigPath())
-	if readErr != nil && !os.IsNotExist(readErr) {
-		return false
-	}
-	wasRunning := s.mgr.Stats().Running
-	if s.mgr.ApplyConfig(s.renderConfig(candidate), wasRunning, false) != nil {
-		return false
+
+	// A metadata-only update must not publish other pending panel edits.
+	nextConfig := s.renderConfig(candidate)
+	var oldConfig []byte
+	var applied, wasRunning bool
+	if nextConfig != beforeConfig {
+		var readErr error
+		oldConfig, readErr = os.ReadFile(s.mgr.ConfigPath())
+		if readErr != nil && !os.IsNotExist(readErr) {
+			return false
+		}
+		if string(oldConfig) != nextConfig {
+			wasRunning = s.mgr.Stats().Running
+			if s.mgr.ApplyConfig(nextConfig, wasRunning, false) != nil {
+				return false
+			}
+			applied = true
+		}
 	}
 	s.mu.Lock()
 	previous := s.state.Clone()
@@ -2255,7 +2277,7 @@ func (s *Server) refreshSingleSubBackground(sub model.Subscription) bool {
 	}
 	s.mu.Unlock()
 	if persistErr != nil {
-		if len(oldConfig) > 0 {
+		if applied && len(oldConfig) > 0 {
 			_ = s.mgr.ApplyConfig(string(oldConfig), wasRunning, false)
 		}
 		return false

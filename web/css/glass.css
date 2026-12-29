@@ -132,6 +132,13 @@
   background: var(--row-hover);
 }
 
+@media (max-width: 1230px) {
+  .daestudio-root[data-glass="on"] .subscriptions td { border-bottom: none; }
+}
+@media (max-width: 1150px) {
+  .daestudio-root[data-glass="on"] :is(.routing-table, .client-row) td { border-bottom: none; }
+}
+
 /* Sidebar Navigation Pills */
 .daestudio-root[data-glass="on"] .nav-btn {
   border-radius: 14px;
@@ -289,16 +296,16 @@
 }
 
 .daestudio-root[data-glass="on"] #btn-save-apply.is-dirty {
-  background: linear-gradient(180deg, rgba(239, 68, 68, 0.94) 0%, rgba(220, 38, 38, 0.94) 100%);
+  background: var(--primary-grad);
   color: #ffffff;
   border: 1px solid rgba(255, 255, 255, 0.34);
   box-shadow:
     inset 0 1.5px 1px rgba(255, 255, 255, 0.42),
-    0 8px 22px -5px rgba(220, 38, 38, 0.48);
+    0 8px 22px -5px rgba(37, 99, 235, 0.38);
 }
 
 .daestudio-root[data-glass="on"] #btn-save-apply.is-dirty:hover:not(:disabled) {
-  background: linear-gradient(180deg, rgba(220, 38, 38, 0.96) 0%, rgba(185, 28, 28, 0.98) 100%);
+  background: var(--primary-hover);
 }
 
 /* Apple-style Glossy Toggle */
@@ -339,6 +346,7 @@
 
 @media (max-width: 600px) {
   .daestudio-root #btn-glass span { display: none; }
+  .daestudio-root[data-glass="on"] .seg-tab { padding-inline: 6px; }
 }
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
@@ -351,6 +359,7 @@
   }
 }
 
+.daestudio-root[data-glass="on"] .metric-box:not(.metric-traffic),
 .daestudio-root[data-glass="on"] #clients-view .client-summary .panel {
   background: var(--card-glass);
   border-color: var(--edge);

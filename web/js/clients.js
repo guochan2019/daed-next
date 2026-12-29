@@ -1,3 +1,4 @@
+import { icon } from "./icons.js";
 import { activeNodes, store, apiFetch, escapeHTML, formatBytes, formatSpeed, toast } from "./store.js";
 import { matchNodesForGroup, afterNetworkExemptions, renderRuleExprText } from "./presets.js";
 
@@ -398,8 +399,8 @@ export async function refreshClients() {
 export function renderClients(root, checkDirtyState) {
   root.innerHTML = `<section id="clients-view">
     <div class="section-top"><h1 class="section-title">终端设备</h1></div>
-    <div class="client-summary">${["在线终端", "活跃连接", "实时下载 ↓", "实时上传 ↑"].map(label =>
-      `<div class="panel"><span class="text-sec">${label}</span><strong>—</strong></div>`).join("")}</div>
+    <div class="client-summary">${[["在线终端", "devices"], ["活跃连接", "traffic"], ["实时下载", "down"], ["实时上传", "up"]].map(([label, symbol]) =>
+      `<div class="panel"><span class="metric-heading text-sec">${icon(symbol)}${label}</span><strong>—</strong></div>`).join("")}</div>
     <div class="panel">
       <div class="panel-head">
         <input class="input" type="search" placeholder="搜索设备名、IP 或 MAC" aria-label="搜索终端">

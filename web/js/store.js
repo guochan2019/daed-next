@@ -6,10 +6,11 @@ export const store = {
   probing: false,
   checkingConn: false,
   connectivity: null,
+  connectivityNotice: "",
   token: (() => { try { return localStorage.getItem("daed_next_token") || ""; } catch { return ""; } })(),
 
   state: null,
-  panelVersion: "v2.1.2",
+  panelVersion: "v2.2.0",
   updateRepo: "",
   geoDataStatus: null,
   geoUpdating: false,
@@ -43,6 +44,7 @@ export const store = {
   clientLogLevel: "",
   nodeFilter: {
     keyword: "",
+    source: "ALL",
     region: "ALL",
     protocol: "ALL",
     sortBy: "latency",

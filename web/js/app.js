@@ -1,3 +1,5 @@
+import { icon } from "./icons.js";
+import { dnsFallback, dnsFormError, nextUpstreamTag, removeUpstream } from "./dns.js";
 import { mountRuleSets } from "./rulesets.js";
 import { renderClients, refreshClients, rememberClientPolicies } from "./clients.js";
 import { showClashImport } from "./clash-import.js";
@@ -122,7 +124,7 @@ async function loadBootstrap() {
       const result = cached.get(node.id);
       if (result) measurements.set(node.id, { ...result, uri: node.uri });
     }
-    store.panelVersion = data.panelVersion || store.panelVersion || "v2.1.2";
+    store.panelVersion = data.panelVersion || store.panelVersion || "v2.2.0";
     store.updateRepo = data.updateRepo ?? store.state?.updateRepo ?? "";
     store.geoDataStatus = data.geoDataStatus || store.geoDataStatus;
     store.configDae = data.configDae || "";
@@ -147,6 +149,7 @@ async function loadBootstrap() {
       return;
     }
     if (!store.state) {
+      setText("service-status-text", "未连接");
       const root = document.getElementById("view-root");
       root.textContent = "加载状态失败：" + err.message + " ";
       const retry = document.createElement("button");
@@ -169,13 +172,19 @@ async function checkConnectivitySilent(manual = false) {
   if (store.activeTab === "overview") renderConnectivityBarDOM();
   try {
     const res = await apiFetch("/api/v1/connectivity");
-    if (res.targets) {
-      store.connectivity = res.targets;
-      if (manual) toast("已完成软路由分流连通性实测", "success");
+    if (!Array.isArray(res.targets) || (!res.targets.length && !res.warning)) {
+      throw new Error(res.error || "未返回检测结果");
     }
-  } catch (_) {}
-  store.checkingConn = false;
-  if (store.activeTab === "overview") renderConnectivityBarDOM();
+    store.connectivity = res.targets;
+    store.connectivityNotice = res.warning || "";
+    if (manual) toast(res.warning || "连通性检测完成", res.warning ? "info" : "success");
+  } catch (err) {
+    store.connectivity = null;
+    store.connectivityNotice = "连通性检测失败：" + err.message + "。请重新检测。";
+  } finally {
+    store.checkingConn = false;
+    if (store.activeTab === "overview") renderConnectivityBarDOM();
+  }
 }
 
 function startTelemetryLoop() {
@@ -307,6 +316,8 @@ function mergePoolFromServerState(serverState, nextConfigDae = "") {
 function normalizeState(state) {
   if (!state.clientMeta || typeof state.clientMeta !== "object" || Array.isArray(state.clientMeta)) state.clientMeta = {};
   for (const key of ["subscriptions", "nodes", "groups", "snapshots"]) state[key] ??= [];
+  state.routing.rules ??= [];
+  state.dns.upstreams ??= [];
   return state;
 }
 
@@ -327,8 +338,17 @@ function syncApplyControls() {
 
 async function saveState(applyReload = true, candidate = store.state, outbound = "") {
   if (!candidate || store.applying) return false;
+  const name = document.getElementById("g-name");
+  if (name && !name.reportValidity()) return false;
+  // Keyboard save does not automatically commit the focused change event.
+  if (name && name === document.activeElement) name.blur();
   if (rawDraft !== null && candidate === store.state && applyReload) {
     return applyRawConfig(rawDraft);
+  }
+  const dnsError = dnsFormError(candidate.dns);
+  if (dnsError) {
+    toast(dnsError, "error");
+    return false;
   }
   store.applying = true;
   syncApplyControls();
@@ -405,6 +425,11 @@ async function applyRawConfig(configDae) {
 
 function switchGroup(index, label, edit) {
   if (store.applying) return;
+  if (rawDraft !== null) {
+    toast("config.dae 有未保存的修改。请先到「系统与日志 → 配置文件」应用或撤销源码修改，再切换出口。", "error");
+    return false;
+  }
+  if (store.dirty && !window.confirm("切换出口时会同时应用当前所有配置修改。继续切换？")) return false;
   const candidate = structuredClone(store.state);
   edit(candidate.groups[index], candidate);
   return saveState(true, candidate, label);
@@ -523,6 +548,18 @@ function setText(id, val) {
 }
 
 let clientTimer;
+function toggleSidebar(open) {
+  const sidebar = document.getElementById("sidebar");
+  const menu = document.getElementById("btn-mobile-menu");
+  if (sidebar.classList.contains("open") === open) return;
+  sidebar.classList.toggle("open", open);
+  document.getElementById("sidebar-backdrop").classList.toggle("hidden", !open);
+  document.querySelector(".workspace").inert = open;
+  menu.setAttribute("aria-expanded", String(open));
+  if (open) sidebar.querySelector(".nav-btn.active")?.focus();
+  else if (menu.offsetWidth) menu.focus({ preventScroll: true });
+}
+
 function switchTab(tab) {
   clearInterval(clientTimer);
   if (tab === "clients") {
@@ -533,21 +570,19 @@ function switchTab(tab) {
   store.activeTab = tab;
   document.querySelectorAll(".nav-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === tab);
+    if (b.dataset.tab === tab) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
   });
-  document.getElementById("sidebar")?.classList.remove("open");
-  document.getElementById("sidebar-backdrop")?.classList.add("hidden");
+  toggleSidebar(false);
   renderPage();
+  window.scrollTo({ top: 0, behavior: "instant" });
 }
 
 function bindGlobalEvents() {
-  for (const event of ["input", "change"]) {
-    document.addEventListener(event, ({ target }) => {
-      if (target.matches("#nd-search, #nd-region, #nd-proto, #nd-sort, #lg-q, #clients-view input[type=search]")) return;
-      checkDirtyState();
-    });
-  }
   window.addEventListener("beforeunload", (event) => {
-    if (!store.dirty || (rawDraft === null && configurationSnapshot(store.state) === savedSnapshot)) return;
+    const name = document.getElementById("g-name");
+    const editingName = name && name.value.trim() !== store.state.groups[store.selectedGroupIdx]?.name;
+    if (!editingName && (!store.dirty || (rawDraft === null && configurationSnapshot(store.state) === savedSnapshot))) return;
     event.preventDefault();
     event.returnValue = true;
   });
@@ -556,14 +591,9 @@ function bindGlobalEvents() {
     if (btn?.dataset.tab) switchTab(btn.dataset.tab);
   });
 
-  document.getElementById("btn-mobile-menu")?.addEventListener("click", () => {
-    document.getElementById("sidebar")?.classList.toggle("open");
-    document.getElementById("sidebar-backdrop")?.classList.toggle("hidden");
-  });
-  document.getElementById("sidebar-backdrop")?.addEventListener("click", () => {
-    document.getElementById("sidebar")?.classList.remove("open");
-    document.getElementById("sidebar-backdrop")?.classList.add("hidden");
-  });
+  document.getElementById("btn-mobile-menu").addEventListener("click", () => toggleSidebar(true));
+  document.getElementById("sidebar-backdrop").addEventListener("click", () => toggleSidebar(false));
+  window.matchMedia("(max-width: 900px)").addEventListener("change", () => toggleSidebar(false));
 
   document.getElementById("side-panel-ver")?.addEventListener("click", () => {
     store.systemSubTab = "logs";
@@ -583,7 +613,8 @@ function bindGlobalEvents() {
       e.preventDefault();
       if (!modalOpen) saveState(true);
     } else if (e.key === "Escape") {
-      closeModal();
+      if (modalOpen) closeModal();
+      else toggleSidebar(false);
     }
   });
 }
@@ -731,7 +762,24 @@ function sharedBackendWarning(nodes) {
   return '<div class="panel panel-pad" role="note">检测到同一订阅中大量 WebSocket 节点使用相同 Host / SNI，可能共享后端。若使用按请求计费的服务，建议仅启用少量节点、检查所有自动策略组，并将探测间隔设为 300～600 秒。固定一个策略组不会停止其他自动组的探测。</div>';
 }
 
+function renderCandidate(node, groupIndex, selected) {
+  const stat = store.stats.endpointTraffic?.[nodeEndpointKey(node)];
+  const active = (stat?.downloadBps || 0) + (stat?.uploadBps || 0) >= 512;
+  return `
+    <button type="button" class="selector-item ${selected ? "selected" : ""}" data-pick-grp="${groupIndex}" data-pick-id="${escapeHTML(node.id)}" aria-pressed="${selected}">
+      <div style="min-width:0;">
+        <div class="selector-item-title" title="${escapeHTML(node.name)}">${escapeHTML(node.name)}</div>
+        <div class="selector-item-sub mono">
+          <span>${escapeHTML((node.protocol || "").toUpperCase())} · ${regionLabel(node.region)}</span>
+          <span class="node-live-rate ${active ? "" : "hidden"}" data-node-rate="${escapeHTML(node.id)}">${active ? ` · ↓ ${formatSpeed(stat.downloadBps)}` : ""}</span>
+        </div>
+      </div>
+      ${probeBadge(node)}
+    </button>`;
+}
+
 function renderOverview(root) {
+  const groupNodes = new Map();
   const st = store.state;
   const s = store.stats;
   const enabledNodes = activeNodes(st);
@@ -743,12 +791,12 @@ function renderOverview(root) {
     <div class="section-top">
       <div>
         <h1 class="section-title">运行概览</h1>
-        <p class="section-sub">查看透明代理连通状态、实时速率，或直接点击下方节点切换出口</p>
+        <p class="section-sub">点击节点即可切换策略组出口。</p>
       </div>
       <div class="toolbar">
-        <button class="btn btn-sm" id="ov-btn-conn">检测连通性</button>
-        <button class="btn btn-sm" id="ov-btn-probe" ${store.probing ? "disabled" : ""}>${store.probing ? "测速中..." : "全节点测速"}</button>
-        <button class="btn btn-sm" id="ov-btn-reload" ${coreMissing ? "disabled" : ""}>热重载</button>
+        <button class="btn btn-sm" id="ov-btn-conn">${icon("traffic")}检测连通性</button>
+        <button class="btn btn-sm btn-primary" id="ov-btn-probe" ${store.probing ? "disabled" : ""}>${icon("speed")}${store.probing ? "测速中…" : "全节点测速"}</button>
+        <button class="btn btn-sm" id="ov-btn-reload" ${coreMissing ? "disabled" : ""}>${icon("reload")}热重载</button>
         ${
           s.running
             ? `<button class="btn btn-sm btn-danger-text" id="ov-btn-stop">停止服务</button>`
@@ -790,17 +838,14 @@ function renderOverview(root) {
     }
 
     ${store.doctor?.checks?.some(c => c.id === "btf" && c.status === "fail") ? `<p role="alert" class="panel panel-pad" style="color:var(--err,#b42318);font-weight:700">当前固件内核缺少 BTF 支持，无法运行 eBPF 代理，请安装对应内核版本的 vmlinux-btf 补丁包或更换支持 BTF 的固件</p>` : ""}
-    <!-- 4-Site Real Connectivity Bar -->
-    <div id="ov-conn-bar" class="conn-bar"></div>
-
     <!-- Runtime metrics -->
     <div class="metrics-row">
-      <div class="metric-box">
+      <div class="metric-box metric-traffic">
         <div class="metric-label">
-          <span>实时吞吐速率</span>
+          <span class="metric-heading">${icon("traffic")}实时流量</span>
           <span class="mono text-muted" id="ov-total-bytes">总计 ↓ ${formatBytes(s.totalDownload)} · ↑ ${formatBytes(s.totalUpload)}</span>
         </div>
-        <div style="display:flex;align-items:baseline;gap:16px;">
+        <div class="metric-rates">
           <div class="metric-val mono" id="ov-down-bps">↓ ${formatSpeed(s.downloadBps)}</div>
           <div class="text-sec mono" id="ov-up-bps">↑ ${formatSpeed(s.uploadBps)}</div>
         </div>
@@ -809,7 +854,7 @@ function renderOverview(root) {
 
       <div class="metric-box">
         <div class="metric-label">
-          <span>dae 内核引擎</span>
+          <span class="metric-heading">${icon("engine")}dae 内核</span>
           <span class="tag ${coreMissing ? "tag-warn" : s.running ? "tag-ok" : "tag-err"}">${coreMissing ? "未安装内核" : s.running ? "运行中" : "未运行"}</span>
         </div>
         <div class="metric-val mono" id="ov-uptime">${coreMissing ? "待安装" : s.running ? "已运行 " + formatUptime(s.uptimeSeconds) : "已停止"}</div>
@@ -822,10 +867,10 @@ function renderOverview(root) {
 
       <div class="metric-box">
         <div class="metric-label">
-          <span>分流工作模式</span>
+          <span class="metric-heading">${icon("route")}分流模式</span>
           <span class="mono tag tag-primary">${escapeHTML(st.global.dialMode)}</span>
         </div>
-        <div class="metric-val">${enabledNodes.length} <span style="font-size: 15px;font-weight:500;color:var(--text-sec);">个可用节点</span></div>
+        <div class="metric-val">${enabledNodes.length} <span style="font-size: 15px;font-weight:500;color:var(--text-sec);">个已启用节点</span></div>
         <div class="metric-meta">
           <span class="meta-chip">LAN <strong class="mono">${escapeHTML((st.global.lanInterfaces || []).join(",") || "无")}</strong></span>
           <span class="meta-chip">WAN <strong class="mono">${escapeHTML(st.global.wanInterface || "auto")}</strong></span>
@@ -835,6 +880,8 @@ function renderOverview(root) {
       </div>
     </div>
 
+    <!-- Connectivity -->
+    <div id="ov-conn-bar" class="conn-bar"></div>
 
     ${sharedBackendWarning(enabledNodes)}
 
@@ -850,7 +897,14 @@ function renderOverview(root) {
           .filter((n) => measurement(n)?.alive)
           .sort((a, b) => measurement(a).latencyMs - measurement(b).latencyMs)[0];
         const grpTraffic = computeGroupTraffic(grp, gIdx, candidates, pinned, isAuto, enabledNodes);
-        const epMap = store.stats?.endpointTraffic || {};
+        const selected = isAuto ? null : pinned || (!grp.pinnedNodeId && !grp.pinnedNodeTag ? candidates[grp.fixedIndex || 0] : null);
+        groupNodes.set(gIdx, { candidates, selected });
+        const sources = grp.filter?.subIds || [];
+        const sourceLabel = grp.mode === "raw" ? "自定义 DSL"
+          : grp.filter?.manualNodeTags?.length || grp.filter?.subTags?.length ? "自定义筛选"
+          : sources.length > 1 ? "多个来源"
+          : sources[0] === "__manual" ? "手动节点"
+          : sources.length && !usableSubs.some(sub => sub.id === sources[0]) ? "来源不可用" : "";
 
         return `
           <div class="panel outbound-panel" data-fold-group="${escapeHTML(grp.id || grp.name)}">
@@ -867,8 +921,9 @@ function renderOverview(root) {
               <div class="outbound-controls">
                 <label class="source-control">订阅源
                   <select class="select select-sm" aria-label="订阅源" data-grp-source="${gIdx}">
+                    ${sourceLabel ? `<option disabled selected>${sourceLabel}</option>` : ""}
                     <option value="">全部订阅源</option>
-                    ${usableSubs.map((sub) => `<option value="${escapeHTML(sub.id)}" ${grp.filter?.subIds?.[0] === sub.id ? "selected" : ""}>${escapeHTML(sub.name || sub.tag)}</option>`).join("")}
+                    ${usableSubs.map((sub) => `<option value="${escapeHTML(sub.id)}" ${!sourceLabel && sources[0] === sub.id ? "selected" : ""}>${escapeHTML(sub.name || sub.tag)}</option>`).join("")}
                   </select>
                 </label>
                 <button class="btn btn-sm" data-grp-auto="${gIdx}" ${isAuto || !matched.length ? "disabled" : ""}>自动选择</button>
@@ -876,42 +931,18 @@ function renderOverview(root) {
             </div>
             <div class="outbound-current">${isAuto
               ? (bestAuto ? "测速参考 · " + escapeHTML(bestAuto.name) : "由 dae 根据策略选择出口")
-              : (pinned || candidates[grp.fixedIndex || 0] ? "固定出口 · " + escapeHTML((pinned || candidates[grp.fixedIndex || 0]).name) : "固定节点不可用，请选择新节点")}</div>
+              : (selected ? "固定出口 · " + escapeHTML(selected.name) : "固定节点不可用，请选择新节点")}</div>
             ${
               candidates.length === 0
                 ? `<div class="empty-box">该策略组暂无匹配节点，请前往「节点与订阅」添加节点或在「策略组管理」调整筛选规则。</div>`
                 : `${candidates.length > 10 ? '<div class="outbound-search"><input class="input input-sm" type="search" aria-label="筛选节点" placeholder="搜索节点名称或协议" data-outbound-search></div>' : ""}
-                  <div class="selector-grid">
-                    ${candidates
-                      .map((n) => {
-                        const selected = !isAuto
-                          ? (pinned ? pinned.id === n.id : !grp.pinnedNodeId && !grp.pinnedNodeTag && candidates[grp.fixedIndex || 0]?.id === n.id)
-                          : false;
-                        const nEp = nodeEndpointKey(n);
-                        const nStat = (nEp && epMap[nEp]) || null;
-                        const nActive = (nStat?.downloadBps || 0) + (nStat?.uploadBps || 0) >= 512;
-                        const searchMeta = `${n.name || ""} ${n.protocol || ""} ${regionLabel(n.region)}`;
-                        return `
-                          <button type="button" class="selector-item ${selected ? "selected" : ""}" data-pick-grp="${gIdx}" data-pick-id="${escapeHTML(n.id)}" data-search-text="${escapeHTML(searchMeta.toLowerCase())}" aria-pressed="${selected}">
-                            <div style="min-width:0;">
-                              <div class="selector-item-title" title="${escapeHTML(n.name)}">${escapeHTML(n.name)}</div>
-                              <div class="selector-item-sub mono">
-                                <span>${escapeHTML((n.protocol || "").toUpperCase())} · ${regionLabel(n.region)}</span>
-                                <span class="node-live-rate ${nActive ? "" : "hidden"}" data-node-rate="${escapeHTML(n.id)}">${nActive ? ` · ↓ ${formatSpeed(nStat.downloadBps)}` : ""}</span>
-                              </div>
-                            </div>
-                            ${probeBadge(n)}
-                          </button>
-                        `;
-                      })
-                      .join("")}
-                  </div><button type="button" class="btn btn-sm hidden" style="margin:0 20px 16px" data-toggle-nodes aria-expanded="false">展开全部节点</button>`
+                  <div class="selector-grid" data-grid-index="${gIdx}"></div>
+                  <button type="button" class="btn btn-sm hidden" style="margin:0 20px 16px" data-toggle-nodes aria-expanded="false">展开全部节点</button>`
             }
           </div>
         `;
       })
       .join("")}
-
   `;
 
   renderConnectivityBarDOM();
@@ -990,61 +1021,75 @@ function renderOverview(root) {
         group.policy = "min_moving_avg";
         clearPin(group);
       });
-      if (select.isConnected) select.value = st.groups[Number(select.dataset.grpSource)].filter?.subIds?.[0] || "";
+      if (select.isConnected) select.selectedIndex = Math.max(0, Array.from(select.options).findIndex(o => o.defaultSelected));
     });
   });
 
-  root.querySelectorAll("[data-fold-group]").forEach((panel) => {
-    const grid = panel.querySelector(".selector-grid");
-    if (!grid) return;
+  // Keep the full candidate pool in memory, but build only the visible cards.
+  const refreshGrid = new Map();
+  overviewResizeObserver = new ResizeObserver(entries => {
+    for (const { target } of entries) refreshGrid.get(target)?.();
+  });
+  root.querySelectorAll("[data-grid-index]").forEach(grid => {
+    const panel = grid.closest("[data-fold-group]");
     const toggle = panel.querySelector("[data-toggle-nodes]");
     const search = panel.querySelector("[data-outbound-search]");
-    const cards = [...grid.querySelectorAll("[data-pick-grp]")];
+    const index = Number(grid.dataset.gridIndex);
+    const { candidates, selected } = groupNodes.get(index);
     const key = panel.dataset.foldGroup;
+    let lastQuery, lastLimit;
     const refresh = () => {
       const query = (search?.value || "").trim().toLowerCase();
-      const matches = cards.filter(c => (c.dataset.searchText || "").includes(query));
-      const columns = getComputedStyle(grid).gridTemplateColumns.split(" ").filter(Boolean).length || 1;
-      const limit = columns * 2;
       const expanded = expandedOverviewGroups.has(key);
-      const visible = new Set(query || expanded ? matches : matches.slice(0, limit));
-      cards.forEach(c => c.classList.toggle("hidden", !visible.has(c)));
-      toggle.classList.toggle("hidden", Boolean(query) || matches.length <= limit);
+      const columns = getComputedStyle(grid).gridTemplateColumns.split(" ").length;
+      const limit = query || expanded ? Infinity : columns * 2;
+      toggle.classList.toggle("hidden", Boolean(query) || candidates.length <= columns * 2);
       toggle.setAttribute("aria-expanded", String(expanded));
-      toggle.textContent = expanded ? "收起为两行" : `展开全部 ${matches.length} 个节点`;
+      toggle.textContent = expanded ? "收起为两行" : `展开全部 ${candidates.length} 个节点`;
+      if (query === lastQuery && limit === lastLimit) return;
+      lastQuery = query;
+      lastLimit = limit;
+      const visible = query ? candidates.filter(n =>
+        `${n.name || ""} ${n.protocol || ""} ${regionLabel(n.region)}`.toLowerCase().includes(query)
+      ) : candidates.slice(0, limit);
+      if (selected && !query && !visible.includes(selected)) visible[visible.length - 1] = selected;
+      grid.innerHTML = visible.map(n => renderCandidate(n, index, n.id === selected?.id)).join("") ||
+        '<div class="empty-box" role="status">未找到匹配的节点</div>';
+      grid.scrollTop = 0;
     };
     toggle.addEventListener("click", () => {
       if (expandedOverviewGroups.has(key)) expandedOverviewGroups.delete(key);
       else expandedOverviewGroups.add(key);
       refresh();
     });
-    search?.addEventListener("input", refresh);
-    refresh();
-    if (!overviewResizeObserver) overviewResizeObserver = new ResizeObserver(() => {
-      root.querySelectorAll("[data-fold-group]").forEach(p => p.refreshNodeRows?.());
-    });
-    panel.refreshNodeRows = refresh;
-    overviewResizeObserver.observe(grid);
-  });
-
-  root.querySelectorAll("[data-pick-grp]").forEach((card) => {
-    card.addEventListener("click", () => {
-      const node = enabledNodes.find((n) => n.id === card.dataset.pickId);
-      if (!node || card.getAttribute("aria-pressed") === "true") return;
-      return switchGroup(Number(card.dataset.pickGrp), node.name, (group) => {
+    grid.addEventListener("click", event => {
+      const card = event.target.closest("[data-pick-id]");
+      if (!card || card.getAttribute("aria-pressed") === "true") return;
+      const node = candidates.find(n => n.id === card.dataset.pickId);
+      if (!node) return;
+      switchGroup(index, node.name, group => {
         clearPin(group);
         group.policy = "fixed";
         group.pinnedNodeId = node.id;
         group.pinnedNodeTag = node.tag;
       });
     });
+    search?.addEventListener("input", refresh);
+    refreshGrid.set(grid, refresh);
+    refresh();
+    overviewResizeObserver.observe(grid);
   });
 }
 
 function renderConnectivityBarDOM() {
   const bar = document.getElementById("ov-conn-bar");
   if (!bar) return;
-  const items = store.connectivity || [
+  document.getElementById("ov-btn-conn").disabled = store.checkingConn;
+  if (!store.checkingConn && store.connectivityNotice && !store.connectivity?.length) {
+    bar.innerHTML = `<div class="conn-notice" role="status">${icon("info")}${escapeHTML(store.connectivityNotice)}</div>`;
+    return;
+  }
+  const items = store.connectivity?.length ? store.connectivity : [
     { name: "国内直连 · 百度", ok: null, latencyMs: 0 },
     { name: "海外连通 · Cloudflare", ok: null, latencyMs: 0 },
     { name: "Google", ok: null, latencyMs: 0 },
@@ -1056,7 +1101,7 @@ function renderConnectivityBarDOM() {
       const cardCls = store.checkingConn || it.ok === null ? "" : it.ok ? "is-ok" : "is-fail";
       const rightHTML =
         store.checkingConn || it.ok === null
-          ? `<span class="tag mono">检测中…</span>`
+          ? `<span class="tag mono">${store.checkingConn ? "检测中…" : "未检测"}</span>`
           : it.ok
           ? `<span class="tag tag-ok mono">${it.latencyMs} ms</span>`
           : `<span class="tag tag-err">不通</span>`;
@@ -1147,13 +1192,14 @@ async function probeNodes(nodeIds = []) {
       method: "POST", timeoutMs: 5000 + Math.ceil(targets.length / 4) * 10000,
       body: JSON.stringify({ nodeIds, timeoutMs: 4000 }),
     });
+    if (!Array.isArray(res.results)) throw new Error(res.error || "未返回测速结果");
     for (const r of res.results) measurements.set(r.id, {...r, uri: uris.get(r.id)});
     toast(`测速完成：${res.results.filter(r => r.alive).length} / ${res.results.length} 个节点响应正常`, "success");
   } catch (err) {
     toast("测速失败: " + err.message, "error");
   } finally {
     store.probing = false;
-    renderPage();
+    if (store.activeTab === "overview" || store.activeTab === "proxies") renderPage();
   }
 }
 
@@ -1163,15 +1209,22 @@ function renderProxiesAndSubs(root) {
   const nf = store.nodeFilter;
   const protocols = ["ALL", ...new Set(allNodes.map((n) => (n.protocol || "").toLowerCase()).filter(Boolean))];
 
+  const sources = new Map(subs.map(sub => [sub.id, sub.name || sub.tag]));
+  const sourceCounts = new Map();
+  for (const n of allNodes) sourceCounts.set(n.subId, (sourceCounts.get(n.subId) || 0) + 1);
+  if (allNodes.some(node => !node.subId)) sources.set("__manual", "手动添加");
+  if (!protocols.includes(nf.protocol)) nf.protocol = "ALL";
+  if (!sources.has(nf.source)) nf.source = "ALL";
   const byId = new Map(allNodes.map(node => [node.id, node]));
   function filterNodes() {
     const q = nf.keyword.trim().toLowerCase();
     return allNodes
       .filter((n) => {
+        if (nf.source !== "ALL" && (n.subId || "__manual") !== nf.source) return false;
         if (nf.region !== "ALL" && (n.region || "OTHER") !== nf.region) return false;
         if (nf.protocol !== "ALL" && (n.protocol || "").toLowerCase() !== nf.protocol) return false;
         if (q) {
-          if (!`${n.name} ${n.address} ${n.tag} ${n.subTag}`.toLowerCase().includes(q)) return false;
+          if (![n.name, n.address, n.tag, n.subTag, sources.get(n.subId)].join(" ").toLowerCase().includes(q)) return false;
         }
         return true;
       })
@@ -1187,11 +1240,11 @@ function renderProxiesAndSubs(root) {
     <div class="section-top">
       <div>
         <h1 class="section-title">节点与订阅</h1>
-        <p class="section-sub">优先测量经节点的 HTTP 请求；入口 TLS / TCP 仅反映到节点服务器的握手耗时。</p>
+        <p class="section-sub">优先测量经节点的 HTTP 请求耗时。入口 TLS / TCP 仅反映握手耗时。</p>
       </div>
       <div class="toolbar">
         <button class="btn btn-sm" id="px-clash-import">导入 OpenClash YAML</button>
-        <button class="btn btn-sm" id="px-btn-add-sub">添加订阅源</button>
+        <button class="btn btn-sm" id="px-btn-add-sub">${icon("plus")}添加订阅源</button>
         <button class="btn btn-sm" id="px-btn-add-node">添加 / 批量导入节点</button>
         <button class="btn btn-sm btn-primary" id="px-btn-probe-all" ${store.probing ? "disabled" : ""}>
           ${store.probing ? "正在测速..." : "测试全部延迟"}
@@ -1203,13 +1256,13 @@ function renderProxiesAndSubs(root) {
     <div class="panel">
       <div class="panel-head">
         <span class="panel-title">订阅源 (${subs.length})</span>
-        <span class="panel-desc">开启自动更新后，后台将按设定小时数自动拉取并热重载</span>
+        <span class="panel-desc">自动更新时，仅在配置变化后热重载</span>
       </div>
       ${
         subs.length === 0
           ? `<div class="empty-box" style="padding:22px;">暂无远程订阅源，可点击右上角「添加订阅源」导入节点订阅。</div>`
           : `<div class="table-wrap">
-              <table class="data-table">
+              <table class="data-table subscriptions">
                 <thead>
                   <tr>
                     <th style="width:60px;">启用</th>
@@ -1231,17 +1284,17 @@ function renderProxiesAndSubs(root) {
                         <tr class="${s.enabled ? "" : "row-disabled"}">
                           <td>
                             <label class="toggle">
-                              <input type="checkbox" data-sub-tog="${idx}" ${s.enabled ? "checked" : ""}/>
+                              <input type="checkbox" aria-label="启用 ${escapeHTML(s.name || s.tag)}" data-sub-tog="${idx}" ${s.enabled ? "checked" : ""}/>
                               <span class="toggle-slider"></span>
                             </label>
                           </td>
                           <td>
                             <div style="font-weight:500;">${escapeHTML(s.name || s.tag)}</div>
                               ${s.lastError ? `<div class="text-danger" role="status">上次更新失败：${escapeHTML(s.lastError)}</div>` : ""}
-                            <div class="text-muted mono" style="font-size: 14px;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Tag: ${escapeHTML(s.tag)} · ${escapeHTML(s.url ? "远程订阅" : "离线导入")}</div>
+                            <div class="text-muted mono subscription-label">Tag: ${escapeHTML(s.tag)} · ${escapeHTML(s.url ? "远程订阅" : "离线导入")}</div>
                           </td>
                           <td><span class="tag mono">${escapeHTML((s.format || "auto").toUpperCase())}</span></td>
-                          <td class="mono">${s.nodeCount || 0}</td>
+                          <td class="mono">${sourceCounts.get(s.id) || 0}</td>
                           <td>
                             ${
                               total > 0
@@ -1269,26 +1322,32 @@ function renderProxiesAndSubs(root) {
     <!-- Nodes Table -->
     <div class="panel">
       <div class="panel-head">
-        <div class="toolbar">
-          <span class="panel-title" id="nd-count" aria-live="polite"></span>
-          <input id="nd-search" class="input input-sm" style="width:210px;" placeholder="搜索名称 / 地址 / 标签..." value="${escapeHTML(nf.keyword)}" />
-          <select id="nd-region" class="select select-sm" style="width:115px;">
-            <option value="ALL" ${nf.region === "ALL" ? "selected" : ""}>全部地区</option>
-            ${REGION_OPTIONS.map((r) => `<option value="${r.code}" ${nf.region === r.code ? "selected" : ""}>${r.label}</option>`).join("")}
-            <option value="OTHER" ${nf.region === "OTHER" ? "selected" : ""}>其他地区</option>
-          </select>
-          <select id="nd-proto" class="select select-sm" style="width:120px;">
-            ${protocols.map((p) => `<option value="${escapeHTML(p)}" ${nf.protocol === p ? "selected" : ""}>${p === "ALL" ? "全部协议" : escapeHTML(p.toUpperCase())}</option>`).join("")}
+        <span class="panel-title" id="nd-count" aria-live="polite"></span>
+        <div class="toolbar nd-tools">
+          <button type="button" id="nd-more" class="btn btn-sm" aria-controls="nd-grid" hidden></button>
+          <button type="button" id="nd-collapse" class="btn btn-sm" aria-controls="nd-grid"></button>
+          <select id="nd-sort" class="select select-sm" aria-label="节点排序">
+            <option value="latency" ${nf.sortBy === "latency" ? "selected" : ""}>按延迟升序</option>
+            <option value="name" ${nf.sortBy === "name" ? "selected" : ""}>按名称排序</option>
           </select>
         </div>
-        <div class="toolbar nd-tools"><button type="button" id="nd-more" class="btn btn-sm" aria-controls="nd-grid" hidden></button>
-        <button type="button" id="nd-collapse" class="btn btn-sm" aria-controls="nd-grid"></button>
-        <select id="nd-sort" class="select select-sm" style="width:140px;">
-          <option value="latency" ${nf.sortBy === "latency" ? "selected" : ""}>按延迟升序</option>
-          <option value="name" ${nf.sortBy === "name" ? "selected" : ""}>按名称排序</option>
-        </select></div>
       </div>
-
+      <div class="nd-filters">
+        <input id="nd-search" type="search" class="input input-sm" aria-label="搜索节点" placeholder="搜索名称、地址或标签" value="${escapeHTML(nf.keyword)}" />
+        <select id="nd-source" class="select select-sm" aria-label="节点来源">
+          <option value="ALL">全部来源</option>
+          ${[...sources].map(([id, label]) => `<option value="${escapeHTML(id)}" ${nf.source === id ? "selected" : ""}>${escapeHTML(label)}</option>`).join("")}
+        </select>
+        <select id="nd-region" class="select select-sm" aria-label="节点地区">
+          <option value="ALL">全部地区</option>
+          ${REGION_OPTIONS.map((r) => `<option value="${r.code}" ${nf.region === r.code ? "selected" : ""}>${r.label}</option>`).join("")}
+          <option value="OTHER" ${nf.region === "OTHER" ? "selected" : ""}>其他地区</option>
+        </select>
+        <select id="nd-proto" class="select select-sm" aria-label="节点协议">
+          ${protocols.map((p) => `<option value="${escapeHTML(p)}" ${nf.protocol === p ? "selected" : ""}>${p === "ALL" ? "全部协议" : escapeHTML(p.toUpperCase())}</option>`).join("")}
+        </select>
+        <button type="button" id="nd-reset" class="btn btn-sm btn-subtle">清除筛选</button>
+      </div>
       <div id="nd-grid"></div>
     </div>
   `;
@@ -1296,6 +1355,7 @@ function renderProxiesAndSubs(root) {
   function redrawNodes() {
     const filtered = filterNodes();
     setText("nd-count", `节点列表 (${filtered.length}/${allNodes.length})`);
+    root.querySelector("#nd-reset").disabled = !nf.keyword && nf.source === "ALL" && nf.region === "ALL" && nf.protocol === "ALL";
     renderNodeCards(root, filtered, probeBadge, bindNodeActions);
   }
   redrawNodes();
@@ -1328,7 +1388,7 @@ function renderProxiesAndSubs(root) {
           mergePoolFromServerState(res.state, res.configDae);
           checkDirtyState();
           toast(`已同步 ${res.addedCount} 个节点`, "success");
-          renderProxiesAndSubs(root);
+          if (store.activeTab !== "clients") renderPage();
         }
       } catch (err) {
         toast("更新失败：" + err.message, "error");
@@ -1367,15 +1427,19 @@ function renderProxiesAndSubs(root) {
       applySearch(e.target.value);
     });
   }
-  root.querySelector("#nd-region")?.addEventListener("change", (e) => {
-    expandNodeList();
-    nf.region = e.target.value;
+  const filters = { source: "#nd-source", region: "#nd-region", protocol: "#nd-proto" };
+  for (const [key, selector] of Object.entries(filters)) {
+    root.querySelector(selector).addEventListener("change", e => {
+      expandNodeList();
+      nf[key] = e.target.value;
+      redrawNodes();
+    });
+  }
+  root.querySelector("#nd-reset").addEventListener("click", () => {
+    nf.keyword = searchEl.value = "";
+    for (const [key, selector] of Object.entries(filters)) nf[key] = root.querySelector(selector).value = "ALL";
     redrawNodes();
-  });
-  root.querySelector("#nd-proto")?.addEventListener("change", (e) => {
-    expandNodeList();
-    nf.protocol = e.target.value;
-    redrawNodes();
+    searchEl.focus();
   });
   root.querySelector("#nd-sort")?.addEventListener("change", (e) => {
     nf.sortBy = e.target.value;
@@ -1683,18 +1747,20 @@ function renderGroups(root) {
   const current = details.get(store.selectedGroupIdx);
   const countLabel = item => !item ? "已停用" : item.count ?? "未知";
   const dslPreview = g ? buildGroupFilterPreview(g, pool, store.state.subscriptions) : "";
+  const summary = item => item?.count != null ? `当前命中 ${item.count} 个节点` : countLabel(item);
 
   root.innerHTML = `
     <div class="section-top">
       <div>
         <h1 class="section-title">策略组管理</h1>
-        <p class="section-sub">定义不同的节点池（如默认代理、AI 专用组、流媒体组）供分流规则调用</p>
+        <p class="section-sub">为分流规则设置候选节点和选路方式。</p>
       </div>
-      <button class="btn btn-sm btn-primary" id="grp-add">新建策略组</button>
+      <button class="btn btn-sm btn-primary" id="grp-add">${icon("plus")}新建策略组</button>
     </div>
 
     <div class="group-layout">
-      <div class="panel">
+      <div class="panel group-list">
+        <div class="panel-head"><span>策略组</span><span>命中节点</span></div>
         ${groups
           .map(
             (item, idx) => `
@@ -1786,10 +1852,10 @@ function renderGroups(root) {
             </div>`
           }
 
-          ${healthNotice(load, current, g)}
+          <div id="group-health">${healthNotice(load, current, g)}</div>
           <div class="field full">
-            <label class="field-label">生成的配置语法预览（${current?.count != null ? `当前命中 ${current.count} 个节点` : countLabel(current)}）</label>
-            <pre class="code-area mono" style="min-height:64px;padding:10px 12px;">${escapeHTML(dslPreview)}</pre>
+            <div class="field-label">配置预览<span id="group-matches" class="field-hint" aria-live="polite">${summary(current)}</span></div>
+            <pre id="group-preview" class="code-area mono" style="min-height:64px;padding:10px 12px;">${escapeHTML(dslPreview)}</pre>
           </div>
         </div>
       `
@@ -1805,9 +1871,12 @@ function renderGroups(root) {
   });
 
   root.querySelector("#grp-add")?.addEventListener("click", () => {
+    const names = new Set(groups.map(item => item.name));
+    let index = groups.length + 1;
+    while (names.has("group_" + index)) index++;
     groups.push({
       id: `grp-${Date.now()}`,
-      name: `group_${groups.length + 1}`,
+      name: `group_${index}`,
       description: "",
       enabled: true,
       policy: "min_moving_avg",
@@ -1822,51 +1891,65 @@ function renderGroups(root) {
   if (!g) return;
   g.filter = g.filter || {};
 
-  root.querySelector("[data-health-extend]")?.addEventListener("click", event => {
-    store.state.global.checkInterval = event.currentTarget.dataset.healthExtend;
+  const health = root.querySelector("#group-health");
+  health.addEventListener("click", event => {
+    const extend = event.target.closest("[data-health-extend]");
+    if (extend) {
+      store.state.global.checkInterval = extend.dataset.healthExtend;
+      checkDirtyState();
+      renderGroups(root);
+      toast("已修改全局检测周期，请点击「保存并应用」生效", "success");
+    } else if (event.target.closest("#g-health-settings")) {
+      store.systemSubTab = "netdns";
+      switchTab("system");
+      const input = document.getElementById("s-chkint");
+      input.focus({ preventScroll: true });
+      input.scrollIntoView({ block: "center" });
+    }
+  });
+  // Refresh the count and preview in place, preserving the focused field and
+  // the next click when the user moves straight from a keyword to a chip.
+  function updatePreview() {
+    const estimate = estimateHealthCheckLoad(store.state, pool);
+    const detail = estimate.groups.find(item => item.index === store.selectedGroupIdx);
+    health.innerHTML = healthNotice(estimate, detail, g);
+    root.querySelector(".group-nav-item.active .tag").textContent = countLabel(detail);
+    root.querySelector("#group-matches").textContent = summary(detail);
+    root.querySelector("#group-preview").textContent = buildGroupFilterPreview(g, pool, store.state.subscriptions);
     checkDirtyState();
-    renderGroups(root);
-    toast("已修改全局检测周期，请点击「保存并应用」生效", "success");
-  });
-  root.querySelector("#g-health-settings")?.addEventListener("click", () => {
-    store.systemSubTab = "netdns";
-    switchTab("system");
-    const input = document.getElementById("s-chkint");
-    input.focus({ preventScroll: true });
-    input.scrollIntoView({ block: "center" });
-  });
+  }
 
   root.querySelector("#g-del")?.addEventListener("click", () => {
     openDeleteGroupModal(store.selectedGroupIdx, root);
   });
   root.querySelector("#g-mode-smart")?.addEventListener("click", () => { g.mode = "smart"; checkDirtyState(); renderGroups(root); });
   root.querySelector("#g-mode-raw")?.addEventListener("click", () => {
-    if (!g.rawFilterDsl) g.rawFilterDsl = buildGroupFilterPreview(g, pool, store.state.subscriptions);
+    if (g.mode === "raw") return;
+    const preview = buildGroupFilterPreview(g, pool, store.state.subscriptions);
+    if (!g.rawFilterDsl || (g.rawFilterDsl !== preview && window.confirm("使用当前筛选条件重新生成 Filter DSL？取消将保留之前的源码。"))) {
+      g.rawFilterDsl = preview;
+    }
     g.mode = "raw";
     checkDirtyState();
     renderGroups(root);
   });
-  root.querySelector("#g-name")?.addEventListener("change", (e) => {
-    const nextName = e.target.value.trim();
-    if (!nextName || nextName === g.name) {
-      e.target.value = g.name;
-      return;
-    }
-    if (["direct", "must_direct", "block"].includes(nextName)) {
-      toast(`「${nextName}」为系统保留出站名，请使用其他名称`, "error");
-      e.target.value = g.name;
-      return;
-    }
-    if (groups.some((other, idx) => idx !== store.selectedGroupIdx && other.name === nextName)) {
-      toast(`已存在同名策略组「${nextName}」`, "error");
-      e.target.value = g.name;
-      return;
-    }
-    const prevName = g.name;
-    g.name = nextName;
-    reassignGroupReferences(store.state, prevName, nextName);
+  const name = root.querySelector("#g-name");
+  name.addEventListener("input", () => {
+    const next = name.value.trim();
+    const error = !next ? "请输入策略组名称"
+      : ["direct", "must_direct", "block"].includes(next) ? `「${next}」为系统保留出站名，请使用其他名称`
+      : groups.some(other => other !== g && other.name === next) ? `已存在同名策略组「${next}」` : "";
+    name.setCustomValidity(error);
+    if (next !== g.name) syncDirtyUI(true);
+    else checkDirtyState();
+  });
+  name.addEventListener("change", () => {
+    if (!name.checkValidity()) return toast(name.validationMessage, "error");
+    const next = name.value.trim();
+    reassignGroupReferences(store.state, g.name, next);
+    g.name = name.value = next;
+    root.querySelector(".group-nav-item.active .mono").textContent = next;
     checkDirtyState();
-    renderGroups(root);
   });
   root.querySelector("#g-pol")?.addEventListener("change", (e) => {
     g.policy = e.target.value;
@@ -1875,9 +1958,7 @@ function renderGroups(root) {
     renderGroups(root);
   });
   root.querySelector("#g-desc")?.addEventListener("input", (e) => { g.description = e.target.value; checkDirtyState(); });
-  root.querySelector("#g-raw")?.addEventListener("input", (e) => { g.rawFilterDsl = e.target.value; checkDirtyState(); });
-
-  root.querySelector("#g-raw")?.addEventListener("change", () => renderGroups(root));
+  root.querySelector("#g-raw")?.addEventListener("input", (e) => { g.rawFilterDsl = e.target.value; updatePreview(); });
   root.querySelectorAll("[data-g-source]").forEach(b => b.onclick = () => {
     g.filter.subIds = toggleItem(g.filter.subIds || [], b.dataset.gSource);
     g.filter.subTags = [];
@@ -1901,9 +1982,8 @@ function renderGroups(root) {
     const input = root.querySelector(selector);
     input?.addEventListener("input", () => {
       g.filter[key] = splitCSV(input.value);
-      checkDirtyState();
+      updatePreview();
     });
-    input?.addEventListener("change", () => renderGroups(root));
   }
 }
 
@@ -2103,7 +2183,7 @@ function renderOutboundOptions(outbounds, selectedValue) {
   const cur = (selectedValue || "").trim();
   const missingOpt =
     cur && !outbounds.includes(cur)
-      ? `<option value="${escapeHTML(cur)}" selected>${escapeHTML(cur)} (策略组不存在)</option>`
+      ? `<option value="${escapeHTML(cur)}" selected>${escapeHTML(cur)} (策略组不存在或已停用)</option>`
       : "";
   return (
     missingOpt +
@@ -2113,15 +2193,45 @@ function renderOutboundOptions(outbounds, selectedValue) {
   );
 }
 
+// Both ways back to the visual editor must parse the same text. A later
+// keystroke or a navigation invalidates any pending response.
+function bindDslEditor(editor, buttons, model, path, apply, redraw) {
+  if (!editor) return;
+  editor.addEventListener("input", () => {
+    model.rawDsl = editor.value;
+    checkDirtyState();
+  });
+  async function parse() {
+    const dsl = editor.value;
+    const current = () => editor.isConnected && editor.value === dsl && !store.applying;
+    try {
+      if (dsl.trim()) {
+        const res = await apiFetch(path, { method: "POST", body: JSON.stringify({ dsl }) });
+        if (!current()) return;
+        if (!res.ok) throw new Error(res.error || "未返回解析结果");
+        apply(res);
+      } else if (!window.confirm("源码为空，是否返回上一次的表单内容？")) {
+        return;
+      }
+      model.mode = "visual";
+      checkDirtyState();
+      redraw();
+    } catch (err) {
+      if (current()) toast("解析 DSL 失败：" + err.message, "error");
+    }
+  }
+  buttons.forEach(button => button.addEventListener("click", parse));
+}
+
 function renderRules(root) {
   const rt = store.state.routing;
-  const outbounds = ["direct", "must_direct", "block", ...store.state.groups.map((g) => g.name)];
+  const outbounds = ["direct", "must_direct", "block", ...store.state.groups.filter(g => g.enabled !== false).map(g => g.name)];
 
   root.innerHTML = `
     <div class="section-top">
       <div>
         <h1 class="section-title">分流规则</h1>
-        <p class="section-sub">自上而下顺序匹配流量，未命中任何规则的流量将走默认兜底出口</p>
+        <p class="section-sub">按顺序匹配规则，未命中的流量走默认出口。</p>
       </div>
       <div class="toolbar">
         <div class="seg-tabs">
@@ -2129,24 +2239,25 @@ function renderRules(root) {
           <button class="seg-tab ${rt.mode === "dsl" ? "active" : ""}" id="rt-dsl">DSL 源码</button>
         </div>
         <button class="btn btn-sm" id="rt-btn-geodata" title="更新 geoip.dat / geosite.dat 分流数据库">Geo 数据库</button>
-        ${rt.mode !== "dsl" ? `<button class="btn btn-sm btn-primary" id="rt-add">新增规则</button>` : ""}
+        ${rt.mode !== "dsl" ? `<button class="btn btn-sm btn-primary" id="rt-add">${icon("plus")}新增规则</button>` : ""}
       </div>
     </div>
 
     <div class="panel">
       <div class="panel-head">
         <div class="toolbar">
-          <span class="text-sec" style="font-size: 15px;">快速添加常用规则组:</span>
-          <select id="rt-preset-sel" class="select select-sm" style="width:270px;">
+          <label class="text-sec" for="rt-preset-sel">场景预设</label>
+          <select id="rt-preset-sel" class="select select-sm">
             ${ROUTING_PRESETS.map((p) => `<option value="${p.id}">${escapeHTML(p.title)}</option>`).join("")}
           </select>
           <button class="btn btn-sm" id="rt-preset-btn">插入规则</button>
         </div>
         <div class="toolbar">
-          <span class="text-sec" style="font-size: 15px;">默认兜底出口 (fallback):</span>
-          <select id="rt-fb" class="select select-sm" style="width:155px;">
-            ${renderOutboundOptions(outbounds, rt.fallback)}
-          </select>
+          ${rt.mode === "dsl" ? '<span class="field-hint">在源码的 fallback 行修改兜底出口</span>' : `
+            <label class="text-sec" for="rt-fb">默认兜底出口</label>
+            <select id="rt-fb" class="select select-sm">
+              ${renderOutboundOptions(outbounds, rt.fallback)}
+            </select>` }
         </div>
       </div>
 
@@ -2159,20 +2270,20 @@ function renderRules(root) {
               <button class="btn btn-sm" id="rt-parse-back">解析回表格视图</button>
             </div>
             <textarea id="rt-dsl-area" class="code-area mono">${escapeHTML(
-              rt.rawDsl || renderRoutingDSLFromRules(rt.rules, rt.fallback)
+              rt.rawDsl ?? renderRoutingDSLFromRules(rt.rules, rt.fallback)
             )}</textarea>
           </div>`
           : `
           <div class="table-wrap">
-            <table class="data-table">
+            <table class="data-table routing-table">
               <thead>
                 <tr>
-                  <th style="width:52px;">优先级</th>
-                  <th style="width:58px;">启用</th>
+                  <th>优先级</th>
+                  <th>启用</th>
                   <th>匹配表达式</th>
-                  <th style="width:160px;">出站策略</th>
+                  <th>出站策略</th>
                   <th>备注</th>
-                  <th style="text-align:right;width:170px;">操作</th>
+                  <th>操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -2183,20 +2294,20 @@ function renderRules(root) {
                       <td class="mono text-muted">${idx + 1}</td>
                       <td>
                         <label class="toggle">
-                          <input type="checkbox" data-r-tog="${idx}" ${r.enabled !== false ? "checked" : ""}/>
+                          <input type="checkbox" aria-label="启用第 ${idx + 1} 条规则" data-r-tog="${idx}" ${r.enabled !== false ? "checked" : ""}/>
                           <span class="toggle-slider"></span>
                         </label>
                       </td>
-                      <td class="mono" style="font-size: 15px;">${escapeHTML(renderRuleExprText(r))}</td>
+                      <td class="mono rule-expression">${escapeHTML(renderRuleExprText(r))}</td>
                       <td>
-                        <select class="select select-sm mono" data-r-ob="${idx}">
+                        <select class="select select-sm mono" aria-label="第 ${idx + 1} 条规则的出站策略" data-r-ob="${idx}">
                           ${renderOutboundOptions(outbounds, r.outbound)}
                         </select>
                       </td>
-                      <td class="text-sec" style="font-size: 15px;">${escapeHTML(r.name || "—")}</td>
+                      <td class="text-sec rule-note">${escapeHTML(r.name || "—")}</td>
                       <td style="text-align:right;white-space:nowrap;">
-                        <button class="btn btn-sm btn-subtle" data-r-up="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
-                        <button class="btn btn-sm btn-subtle" data-r-dn="${idx}" ${idx === rt.rules.length - 1 ? "disabled" : ""}>↓</button>
+                        <button class="btn btn-sm btn-subtle" aria-label="上移第 ${idx + 1} 条规则" data-r-up="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
+                        <button class="btn btn-sm btn-subtle" aria-label="下移第 ${idx + 1} 条规则" data-r-dn="${idx}" ${idx === rt.rules.length - 1 ? "disabled" : ""}>↓</button>
                         <button class="btn btn-sm btn-subtle" data-r-ed="${idx}">编辑</button>
                         <button class="btn btn-sm btn-danger-text" data-r-rm="${idx}">删除</button>
                       </td>
@@ -2229,42 +2340,19 @@ function renderRules(root) {
 
   root.querySelector("#rt-fb")?.addEventListener("change", (e) => { rt.fallback = e.target.value; checkDirtyState(); });
 
-  root.querySelector("#rt-vis")?.addEventListener("click", async () => {
-    if (rt.mode === "dsl" && rt.rawDsl) {
-      try {
-        const res = await apiFetch("/api/v1/routing/parse-dsl", { method: "POST", body: JSON.stringify({ dsl: rt.rawDsl }) });
-        if (res.ok) { rt.rules = res.rules || []; rt.fallback = res.fallback || rt.fallback; }
-      } catch (err) {
-        toast("解析分流 DSL 失败：" + err.message, "error");
-        return;
-      }
-    }
-    rt.mode = "visual";
-    renderRules(root);
-  });
   root.querySelector("#rt-dsl")?.addEventListener("click", () => {
+    if (rt.mode === "dsl") return;
     rt.rawDsl = renderRoutingDSLFromRules(rt.rules, rt.fallback);
     rt.mode = "dsl";
+    checkDirtyState();
     renderRules(root);
   });
-  root.querySelector("#rt-dsl-area")?.addEventListener("input", (e) => { rt.rawDsl = e.target.value; checkDirtyState(); });
-  root.querySelector("#rt-parse-back")?.addEventListener("click", async () => {
-    try {
-      const dsl = root.querySelector("#rt-dsl-area").value;
-      const res = await apiFetch("/api/v1/routing/parse-dsl", { method: "POST", body: JSON.stringify({ dsl }) });
-      if (res.ok) {
-        rt.rules = res.rules || [];
-        rt.fallback = res.fallback || rt.fallback;
-        rt.mode = "visual";
-        checkDirtyState();
-        renderRules(root);
-      } else {
-        toast(res.error || "解析分流 DSL 失败", "error");
-      }
-    } catch (err) {
-      toast("解析分流 DSL 失败：" + err.message, "error");
-    }
-  });
+  bindDslEditor(root.querySelector("#rt-dsl-area"), root.querySelectorAll("#rt-vis, #rt-parse-back"),
+    rt, "/api/v1/routing/parse-dsl", res => {
+      if (!res.rules?.length && !/^\s*fallback\s*:/m.test(rt.rawDsl)) throw new Error("未识别到规则或兜底出口，请检查源码");
+      rt.rules = res.rules || [];
+      rt.fallback = res.fallback || rt.fallback;
+    }, () => renderRules(root));
 
   root.querySelector("#rt-add")?.addEventListener("click", () => openRuleModal(null, -1));
   root.querySelector("#rt-btn-geodata")?.addEventListener("click", () => {
@@ -2434,12 +2522,12 @@ function renderSystem(root) {
     <div class="section-top">
       <div>
         <h1 class="section-title">系统与日志</h1>
-        <p class="section-sub">管理软路由网卡接口、DNS 防污染上游、原生 config.dae 源码与内核运行日志</p>
+        <p class="section-sub">管理网络接口、DNS 和配置文件，查看内核日志。</p>
       </div>
       <div class="seg-tabs">
-        <button class="seg-tab ${sub === "netdns" ? "active" : ""}" data-sys-tab="netdns">网络接口与 DNS</button>
-        <button class="seg-tab ${sub === "configfile" ? "active" : ""}" data-sys-tab="configfile">配置文件 (config.dae)</button>
-        <button class="seg-tab ${sub === "logs" ? "active" : ""}" data-sys-tab="logs">运行日志与环境体检</button>
+        <button class="seg-tab ${sub === "netdns" ? "active" : ""}" data-sys-tab="netdns">网络与 DNS</button>
+        <button class="seg-tab ${sub === "configfile" ? "active" : ""}" data-sys-tab="configfile">配置文件</button>
+        <button class="seg-tab ${sub === "logs" ? "active" : ""}" data-sys-tab="logs">日志与体检</button>
       </div>
     </div>
     <div id="sys-body" style="display:flex;flex-direction:column;gap:16px;"></div>
@@ -2464,6 +2552,7 @@ function renderSysNetDNS(container) {
     !(store.state.dns.requestRules || []).some(rule => rule.enabled !== false && rule.expr === aaaaExpr && rule.target === "reject");
   const g = store.state.global;
   const dns = store.state.dns;
+  const fallback = dnsFallback(dns);
   const ifaces = (store.doctor?.interfaces || [])
     .map((i) => i.name)
     .filter((n) => n && !n.startsWith("ip6") && !n.startsWith("gre") && !n.startsWith("erspan") && !n.startsWith("sit") && n !== "teql0" && n !== "tunl0" && n !== "dummy0");
@@ -2475,7 +2564,7 @@ function renderSysNetDNS(container) {
         <div class="panel-title">接口绑定与核心参数</div>
 
         <div class="field">
-          <label class="field-label">LAN 局域网代理接口 (点击选择软路由接口)</label>
+          <label class="field-label">LAN 局域网代理接口</label>
           <div class="chips">
             ${(ifaces.length ? ifaces : ["br-lan", "eth0"])
               .map((name) => {
@@ -2484,20 +2573,20 @@ function renderSysNetDNS(container) {
               })
               .join("")}
           </div>
-          <span class="field-hint">软路由作主路由/旁路由时勾选局域网桥接接口（通常为 br-lan）</span>
+          <span class="field-hint">选择局域网桥接接口，通常为 br-lan。</span>
         </div>
 
         <div class="form-grid">
           <div class="field">
             <label class="field-label">WAN 出口接口</label>
             <input id="s-wan" class="input mono" value="${escapeHTML(g.wanInterface)}" placeholder="auto" />
-            <span class="field-hint">默认填 auto 自动绑定拨号出口 (如 pppoe-wan)</span>
+            <span class="field-hint">auto 自动选择拨号出口。</span>
           </div>
           <div class="field">
             <label class="field-label">域名嗅探模式 (dial_mode)</label>
             <select id="s-dial" class="select">
-              <option value="domain+" ${g.dialMode === "domain+" ? "selected" : ""}>domain+ (嗅探域名直连代理解析 · 推荐)</option>
-              <option value="domain++" ${g.dialMode === "domain++" ? "selected" : ""}>domain++ (强制嗅探域名重路由)</option>
+              <option value="domain+" ${g.dialMode === "domain+" ? "selected" : ""}>domain+（推荐）</option>
+              <option value="domain++" ${g.dialMode === "domain++" ? "selected" : ""}>domain++（强制嗅探）</option>
               <option value="domain" ${g.dialMode === "domain" ? "selected" : ""}>domain (标准嗅探)</option>
               <option value="ip" ${g.dialMode === "ip" ? "selected" : ""}>ip (纯目标 IP 拨号)</option>
             </select>
@@ -2518,16 +2607,18 @@ function renderSysNetDNS(container) {
           <div class="field">
             <label class="field-label" for="s-chkint">节点健康检测周期</label>
             <input id="s-chkint" class="input mono" value="${escapeHTML(g.checkInterval)}" aria-describedby="health-estimate health-short" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="s-tport">TProxy 端口</label>
+            <input id="s-tport" type="number" class="input mono" value="${g.tproxyPort || 12345}" />
+          </div>
+          <div class="field full">
             <div class="chips health-presets">
               ${[["300s", "默认"], ["600s", "推荐防风控"], ["1800s", "超低频"]].map(([value, label]) =>
                 `<button type="button" class="chip-btn" data-interval="${value}">${value} (${label})</button>`).join("")}
             </div>
             <div class="field-hint" id="health-estimate"></div>
             <div class="health-notice" role="status" id="health-short" hidden></div>
-          </div>
-          <div class="field">
-            <label class="field-label">TProxy 端口</label>
-            <input id="s-tport" type="number" class="input mono" value="${g.tproxyPort || 12345}" />
           </div>
         </div>
 
@@ -2567,10 +2658,9 @@ function renderSysNetDNS(container) {
         </div>
       </div>
 
-      <!-- Right: Clean DNS Config -->
-      <div class="panel panel-pad" style="display:flex;flex-direction:column;gap:14px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <span class="panel-title">DNS 上游与防污染分流</span>
+      <div class="panel panel-pad dns-panel">
+        <div class="dns-heading">
+          <span class="panel-title">DNS 上游与分流</span>
           <div class="seg-tabs">
             <button class="seg-tab ${dns.mode !== "dsl" ? "active" : ""}" id="dns-m-vis">表单模式</button>
             <button class="seg-tab ${dns.mode === "dsl" ? "active" : ""}" id="dns-m-dsl">DSL 源码</button>
@@ -2579,28 +2669,26 @@ function renderSysNetDNS(container) {
 
         ${
           dns.mode === "dsl"
-            ? `<div style="display:flex;justify-content:space-between;align-items:center;">
-                 <span class="field-hint">直接编辑 dns { ... } 内部语句，切换回表单模式将自动解析同步</span>
+            ? `<div class="dns-heading">
+                 <span class="field-hint">编辑 dns { ... } 内部语句。使用自定义参数时，请保留源码模式。</span>
                  <button type="button" class="btn btn-sm" id="dns-parse-back">解析回表单模式</button>
                </div>
                <textarea id="dns-raw-txt" class="code-area mono" style="min-height:300px;">${escapeHTML(
-                 dns.rawDsl || renderDNSDSLFromVisual(dns)
+                 dns.rawDsl ?? renderDNSDSLFromVisual(dns)
                )}</textarea>`
             : `
-            <div class="form-grid">
+            <div class="form-grid dns-defaults">
               <div class="field">
-                <label class="field-label">本地监听地址 (bind, 可选)</label>
+                <label class="field-label" for="dns-bind">本地监听地址（可选）</label>
                 <input id="dns-bind" class="input mono" value="${escapeHTML(dns.bind || "")}" placeholder="127.0.0.1:15353" />
               </div>
               <div class="field">
-                <label class="field-label">默认兜底上游 (海外防污染)</label>
+                <label class="field-label" for="dns-fb">默认兜底上游</label>
                 <select id="dns-fb" class="select mono">
-                  ${
-                    dns.requestFallback && !(dns.upstreams || []).some((u) => u.tag === dns.requestFallback)
-                      ? `<option value="${escapeHTML(dns.requestFallback)}" selected>${escapeHTML(dns.requestFallback)} (上游不存在)</option>`
-                      : ""
-                  }
-                  ${(dns.upstreams || []).map((u) => `<option value="${escapeHTML(u.tag)}" ${dns.requestFallback === u.tag ? "selected" : ""}>${escapeHTML(u.tag)} (${escapeHTML(u.url)})</option>`).join("")}
+                  ${!dns.upstreams.some(u => u.tag === fallback)
+                    ? `<option value="${escapeHTML(fallback)}" selected>${escapeHTML(fallback)}${["asis", "reject"].includes(fallback) ? "" : "（上游不存在）"}</option>`
+                    : ""}
+                  ${dns.upstreams.map(u => `<option value="${escapeHTML(u.tag)}" ${fallback === u.tag ? "selected" : ""}>${escapeHTML(u.tag)} (${escapeHTML(u.url)})</option>`).join("")}
                 </select>
               </div>
             </div>
@@ -2608,24 +2696,15 @@ function renderSysNetDNS(container) {
             <div class="field">
               <label class="field-label">
                 <span>上游 DNS 服务器</span>
-                <button type="button" class="btn btn-sm" id="dns-add-up">+ 添加上游</button>
+                <button type="button" class="btn btn-sm" id="dns-add-up">${icon("plus")}添加上游</button>
               </label>
-              <div class="table-wrap" style="border:1px solid var(--border);border-radius:7px;">
-                <table class="data-table">
-                  <thead><tr><th>标识</th><th>地址 (推荐国内 https:// 或 udp://, 海外 https://)</th><th></th></tr></thead>
-                  <tbody>
-                    ${(dns.upstreams || [])
-                      .map(
-                        (u, idx) => `
-                        <tr>
-                          <td class="mono">${escapeHTML(u.tag)}</td>
-                          <td><input class="input input-sm mono" data-up-url="${idx}" value="${escapeHTML(u.url)}" /></td>
-                          <td style="text-align:right;"><button class="btn btn-sm btn-danger-text" data-up-rm="${idx}" ${(dns.upstreams || []).length <= 1 ? "disabled" : ""}>删除</button></td>
-                        </tr>`
-                      )
-                      .join("")}
-                  </tbody>
-                </table>
+              <div class="dns-upstreams">
+                ${dns.upstreams.map((u, idx) => `
+                  <div class="dns-upstream">
+                    <label class="mono" for="dns-url-${idx}" title="${escapeHTML(u.note || u.tag)}">${escapeHTML(u.tag)}</label>
+                    <input id="dns-url-${idx}" class="input input-sm mono" data-up-url="${idx}" value="${escapeHTML(u.url)}" required />
+                    <button type="button" class="btn btn-sm btn-danger-text" aria-label="删除上游 ${escapeHTML(u.tag)}" data-up-rm="${idx}" ${dns.upstreams.length <= 1 ? "disabled" : ""}>删除</button>
+                  </div>`).join("")}
               </div>
             </div>
 
@@ -2635,18 +2714,18 @@ function renderSysNetDNS(container) {
                 <table class="data-table">
                   <thead><tr><th style="width:52px;">启用</th><th>匹配条件</th><th>目标上游</th></tr></thead>
                   <tbody>
-                    ${managedAAAA ? `<tr><td><span title="由「核心与接口」的 IPv6 策略控制">自动</span></td><td class="mono">${escapeHTML(aaaaExpr)}</td><td class="mono">reject</td></tr>` : ""}
+                    ${managedAAAA ? `<tr><td><span title="由「日志与体检」的 IPv6 策略控制">自动</span></td><td class="mono">${escapeHTML(aaaaExpr)}</td><td class="mono">reject</td></tr>` : ""}
                     ${(dns.requestRules || [])
                       .map(
                         (r, idx) => `
                         <tr class="${r.enabled !== false ? "" : "row-disabled"}">
                           <td>
                             <label class="toggle">
-                              <input type="checkbox" data-dreq-tog="${idx}" ${r.enabled !== false ? "checked" : ""}/>
+                              <input type="checkbox" aria-label="启用第 ${idx + 1} 条 DNS 请求规则" data-dreq-tog="${idx}" ${r.enabled !== false ? "checked" : ""}/>
                               <span class="toggle-slider"></span>
                             </label>
                           </td>
-                          <td class="mono" style="font-size: 15px;">${escapeHTML(r.expr)}</td>
+                          <td class="mono">${escapeHTML(r.expr)}</td>
                           <td class="mono">${escapeHTML(r.target)}</td>
                         </tr>`
                       )
@@ -2659,7 +2738,7 @@ function renderSysNetDNS(container) {
             ${
               (dns.responseRules || []).length > 0
                 ? `<div class="field">
-                     <label class="field-label">DNS 响应过滤规则 (response)</label>
+                     <label class="field-label">DNS 响应过滤规则</label>
                      <div class="table-wrap" style="border:1px solid var(--border);border-radius:7px;">
                        <table class="data-table">
                          <thead><tr><th style="width:52px;">启用</th><th>匹配条件</th><th>处理动作</th></tr></thead>
@@ -2670,11 +2749,11 @@ function renderSysNetDNS(container) {
                                <tr class="${r.enabled !== false ? "" : "row-disabled"}">
                                  <td>
                                    <label class="toggle">
-                                     <input type="checkbox" data-dresp-tog="${idx}" ${r.enabled !== false ? "checked" : ""}/>
+                                     <input type="checkbox" aria-label="启用第 ${idx + 1} 条 DNS 响应规则" data-dresp-tog="${idx}" ${r.enabled !== false ? "checked" : ""}/>
                                      <span class="toggle-slider"></span>
                                    </label>
                                  </td>
-                                 <td class="mono" style="font-size: 15px;">${escapeHTML(r.expr)}</td>
+                                 <td class="mono">${escapeHTML(r.expr)}</td>
                                  <td class="mono">${escapeHTML(r.target)}</td>
                                </tr>`
                              )
@@ -2774,62 +2853,42 @@ function renderSysNetDNS(container) {
     }
   });
 
-  const syncDNSFromDSL = async (dslText) => {
-    const raw = String(dslText ?? dns.rawDsl ?? "").trim();
-    if (!raw) {
-      dns.mode = "visual";
-      checkDirtyState();
-      renderSysNetDNS(container);
-      return;
-    }
-    try {
-      const res = await apiFetch("/api/v1/dns/parse-dsl", {
-        method: "POST",
-        body: JSON.stringify({ dsl: raw }),
-      });
-      if (res.ok && res.dns) {
-        if ((res.dns.upstreams || []).length === 0) {
-          toast("当前 DNS DSL 未检测到标准 upstream 块，已保留上次表单字段", "info");
-        } else {
-          dns.bind = res.dns.bind || "";
-          dns.ipVersionPrefer = res.dns.ipVersionPrefer || 0;
-          dns.upstreams = res.dns.upstreams;
-          dns.requestRules = res.dns.requestRules || [];
-          dns.requestFallback = res.dns.requestFallback || res.dns.upstreams[0].tag;
-          dns.responseRules = res.dns.responseRules || [];
-          dns.responseFallback = res.dns.responseFallback || "accept";
-        }
-      }
-      dns.mode = "visual";
-      checkDirtyState();
-      renderSysNetDNS(container);
-    } catch (err) {
-      toast("解析 DNS DSL 失败：" + err.message, "error");
-    }
-  };
-
-  container.querySelector("#dns-m-vis")?.addEventListener("click", () => {
-    if (dns.mode === "dsl") {
-      syncDNSFromDSL(container.querySelector("#dns-raw-txt")?.value ?? dns.rawDsl);
-    }
-  });
-  container.querySelector("#dns-parse-back")?.addEventListener("click", () => {
-    syncDNSFromDSL(container.querySelector("#dns-raw-txt")?.value ?? dns.rawDsl);
-  });
+  bindDslEditor(container.querySelector("#dns-raw-txt"), container.querySelectorAll("#dns-m-vis, #dns-parse-back"),
+    dns, "/api/v1/dns/parse-dsl", res => {
+      if (!res.dns?.upstreams?.length) throw new Error("未识别到 DNS 上游，请检查 upstream 配置");
+      dns.bind = res.dns.bind || "";
+      dns.ipVersionPrefer = res.dns.ipVersionPrefer || 0;
+      dns.upstreams = res.dns.upstreams;
+      dns.requestRules = res.dns.requestRules || [];
+      dns.requestFallback = dnsFallback(res.dns);
+      dns.responseRules = res.dns.responseRules || [];
+      dns.responseFallback = res.dns.responseFallback || "accept";
+    }, () => renderSysNetDNS(container));
   container.querySelector("#dns-m-dsl")?.addEventListener("click", () => {
     if (dns.mode !== "dsl") {
+      const empty = dns.upstreams.findIndex(up => !up.url?.trim());
+      if (empty !== -1) {
+        container.querySelector(`[data-up-url="${empty}"]`).focus();
+        toast(dnsFormError(dns), "error");
+        return;
+      }
       dns.rawDsl = renderDNSDSLFromVisual(dns);
       dns.mode = "dsl";
       checkDirtyState();
       renderSysNetDNS(container);
     }
   });
-  container.querySelector("#dns-raw-txt")?.addEventListener("input", (e) => { dns.rawDsl = e.target.value; checkDirtyState(); });
   bindG("#dns-bind", (el) => (dns.bind = el.value.trim()));
   bindG("#dns-fb", (el) => (dns.requestFallback = el.value));
 
   container.querySelectorAll("[data-up-url]").forEach((inp) => {
-    inp.addEventListener("input", () => { dns.upstreams[Number(inp.dataset.upUrl)].url = inp.value.trim(); checkDirtyState(); });
+    inp.addEventListener("input", () => {
+      const upstream = dns.upstreams[Number(inp.dataset.upUrl)];
+      upstream.url = inp.value.trim();
+      const option = [...container.querySelector("#dns-fb").options].find(o => o.value === upstream.tag);
+      if (option) option.textContent = upstream.tag + " (" + upstream.url + ")";
+      checkDirtyState();
+    });
   });
   container.querySelectorAll("[data-up-rm]").forEach((b) => {
     b.addEventListener("click", () => openDeleteDnsUpstreamModal(Number(b.dataset.upRm), container));
@@ -2841,9 +2900,12 @@ function renderSysNetDNS(container) {
     c.addEventListener("change", () => { dns.responseRules[Number(c.dataset.drespTog)].enabled = c.checked; checkDirtyState(); renderSysNetDNS(container); });
   });
   container.querySelector("#dns-add-up")?.addEventListener("click", () => {
-    dns.upstreams.push({ tag: `dns_${dns.upstreams.length + 1}`, url: "https://1.1.1.1/dns-query", note: "" });
+    // Keep an implicit fallback pointing at the same server after appending.
+    if (!dns.requestFallback && dns.upstreams.length) dns.requestFallback = dnsFallback(dns);
+    dns.upstreams.push({ tag: nextUpstreamTag(dns.upstreams), url: "https://1.1.1.1/dns-query", note: "" });
     checkDirtyState();
     renderSysNetDNS(container);
+    container.querySelector(`[data-up-url="${dns.upstreams.length - 1}"]`).select();
   });
 }
 
@@ -2856,62 +2918,34 @@ function openDeleteDnsUpstreamModal(upIdx, container) {
     toast("至少需要保留一个上游 DNS 服务器", "error");
     return;
   }
-  const tag = (target.tag || "").trim();
-  const remaining = upstreams.filter((_, idx) => idx !== upIdx);
-  const remainingTags = new Set(remaining.map((u) => u.tag));
-  const defaultTarget =
-    dns.requestFallback && dns.requestFallback !== tag && remainingTags.has(dns.requestFallback)
-      ? dns.requestFallback
-      : remaining[0].tag;
-
-  const fallbackAffected = (dns.requestFallback || "").trim() === tag;
-  const affectedReqRules = (dns.requestRules || []).filter((r) => (r.target || "").trim() === tag);
-  const upstreamCallRe = new RegExp(`\\bupstream\\(\\s*${tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\)`);
-  const affectedRespRules = (dns.responseRules || []).filter(
-    (r) => (r.target || "").trim() === tag || upstreamCallRe.test(r.expr || "")
-  );
-  const totalRefs = (fallbackAffected ? 1 : 0) + affectedReqRules.length + affectedRespRules.length;
+  const tag = target.tag;
+  const remaining = upstreams.filter((_, i) => i !== upIdx);
+  const defaultTarget = remaining.find(u => u.tag === dnsFallback(dns))?.tag || remaining[0].tag;
+  const { affected } = removeUpstream(dns, upIdx, defaultTarget);
 
   openModal({
     title: `删除 DNS 上游「${tag}」`,
-    bodyHTML:
-      totalRefs === 0
-        ? `<div style="font-size:15px;line-height:1.65;color:var(--text-sec);">
-             该 DNS 上游当前未被任何请求或响应规则引用，确认删除 <code class="mono">${escapeHTML(tag)}</code> 吗？
-           </div>`
-        : `<div style="background:var(--warn-bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:11px 14px;font-size:15px;line-height:1.65;">
-             检测到 <strong>${totalRefs}</strong> 处 DNS 规则或兜底配置引用了上游 <code class="mono">${escapeHTML(tag)}</code>。确认删除后，这些引用将自动迁移至 <code class="mono">${escapeHTML(defaultTarget)}</code>。
-           </div>`,
+    bodyHTML: affected ? `
+      <p>有 ${affected} 条规则或兜底配置使用此上游，删除时会一并迁移。</p>
+      <label class="field">迁移至
+        <select id="dns-replacement" class="select mono">
+          ${remaining.map(u => `<option value="${escapeHTML(u.tag)}" ${defaultTarget === u.tag ? "selected" : ""}>${escapeHTML(u.tag)} (${escapeHTML(u.url)})</option>`).join("")}
+        </select>
+      </label>` : `<p>确认删除上游 <code class="mono">${escapeHTML(tag)}</code> 吗？</p>`,
     footerHTML: `
       <button class="btn" id="m-dup-cancel">取消</button>
-      <button class="btn btn-primary" id="m-dup-ok">${
-        totalRefs > 0 ? `确认删除并迁移至「${escapeHTML(defaultTarget)}」` : "确认删除"
-      }</button>
-    `,
+      <button class="btn btn-primary" id="m-dup-ok">${affected ? "确认删除并迁移" : "确认删除"}</button>`,
     onMount(box) {
-      box.querySelector("#m-dup-cancel")?.addEventListener("click", closeModal);
-      box.querySelector("#m-dup-ok")?.addEventListener("click", () => {
-        if (fallbackAffected) dns.requestFallback = defaultTarget;
-        for (const r of dns.requestRules || []) {
-          if ((r.target || "").trim() === tag) r.target = defaultTarget;
-        }
-        for (const r of dns.responseRules || []) {
-          if ((r.target || "").trim() === tag) r.target = defaultTarget;
-          if (upstreamCallRe.test(r.expr || "")) {
-            r.expr = r.expr.replace(upstreamCallRe, `upstream(${defaultTarget})`);
-          }
-        }
-        upstreams.splice(upIdx, 1);
-        dns.rawDsl = renderDNSDSLFromVisual(dns);
+      box.querySelector("#m-dup-cancel").addEventListener("click", closeModal);
+      box.querySelector("#m-dup-ok").addEventListener("click", () => {
+        const replacement = box.querySelector("#dns-replacement")?.value || defaultTarget;
+        const { next } = removeUpstream(dns, upIdx, replacement);
+        next.rawDsl = renderDNSDSLFromVisual(next);
+        store.state.dns = next;
         checkDirtyState();
         closeModal();
         renderSysNetDNS(container);
-        toast(
-          totalRefs > 0
-            ? `已删除上游「${tag}」，${totalRefs} 处引用已迁移至「${defaultTarget}」`
-            : `已删除上游「${tag}」`,
-          "success"
-        );
+        toast(affected ? `已删除「${tag}」，${affected} 处引用已迁移至「${replacement}」` : `已删除上游「${tag}」`, "success");
       });
     },
   });
@@ -2924,7 +2958,7 @@ async function renderSysConfigFile(container) {
       method: "POST",
       body: JSON.stringify({ state: store.state }),
     });
-    if (syncRes.configDae) store.configDae = syncRes.configDae;
+    if (container.isConnected && syncRes.configDae) store.configDae = syncRes.configDae;
   } catch (_) {}
   if (!container.isConnected || store.activeTab !== "system" || store.systemSubTab !== "configfile") return;
 
@@ -2941,6 +2975,7 @@ async function renderSysConfigFile(container) {
         <div class="toolbar">
           <button class="btn btn-sm btn-danger-text" id="cfg-btn-reset">恢复默认设置</button>
           <button class="btn btn-sm" id="cfg-btn-snap">保存为备份快照</button>
+          <button class="btn btn-sm ${rawDraft === null ? "hidden" : ""}" id="cfg-btn-discard">撤销源码修改</button>
           <button class="btn btn-sm" id="cfg-btn-copy">复制</button>
           <button class="btn btn-sm" id="cfg-btn-dl">下载 .dae</button>
           <button class="btn btn-sm btn-primary" id="cfg-btn-apply-raw">解析并热重载</button>
@@ -3018,9 +3053,17 @@ async function renderSysConfigFile(container) {
     }
   });
   const rawEditor = container.querySelector("#cfg-raw-editor");
+  const discard = container.querySelector("#cfg-btn-discard");
   rawEditor.addEventListener("input", () => {
     rawDraft = rawEditor.value === store.configDae ? null : rawEditor.value;
+    discard.classList.toggle("hidden", rawDraft === null);
     checkDirtyState();
+  });
+  discard.addEventListener("click", () => {
+    if (!window.confirm("撤销尚未应用的 config.dae 源码修改？表单中的修改会保留。")) return;
+    rawDraft = null;
+    checkDirtyState();
+    renderSysConfigFile(container);
   });
   container.querySelector("#cfg-btn-apply-raw")?.addEventListener("click", () => applyRawConfig(rawEditor.value));
   container.querySelectorAll("[data-snap-del]").forEach((b) => {
@@ -3669,9 +3712,9 @@ function renderSysLogs(container) {
           <div>
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="panel-title">DaeStudio 面板更新</span>
-              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.1.2")}</span>
+              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.2.0")}</span>
             </div>
-            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.1.2")} · 支持在线检测与 SHA-256 校验升级</div>
+            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.2.0")} · 支持在线检测与 SHA-256 校验升级</div>
           </div>
           <div class="toolbar">
             <a id="panel-release-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">发行说明</a>

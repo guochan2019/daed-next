@@ -1,6 +1,6 @@
 APP_NAME := daed-next
 BUILD_DIR := dist
-VERSION ?= v2.1.2
+VERSION ?= v2.2.0
 DEFAULT_REPO ?= guochan2019/daed-next
 LDFLAGS := -s -w -X daed-next/internal/daemon.PanelVersion=$(VERSION) -X daed-next/internal/daemon.DefaultUpdateRepo=$(DEFAULT_REPO)
 

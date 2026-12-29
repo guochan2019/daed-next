@@ -263,6 +263,38 @@ routing {
 	}
 }
 
+func TestImportedDNSDoesNotInheritPreviousRulesOrFallbacks(t *testing.T) {
+	st := model.DefaultState()
+	st.DNS.ResponseFallback = "googledns"
+	for _, request := range []string{"", "request {\n}\n"} {
+		cfg := `dns {
+    upstream {
+        local: 'udp://192.0.2.1:53'
+    }
+    routing {
+        ` + request + `
+        response {
+            upstream(local) -> accept
+        }
+    }
+}
+routing {
+    fallback: direct
+}`
+		got, err := ParseConfigDAE(cfg, st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.DNS.RequestRules) != 0 || got.DNS.RequestFallback != "" ||
+			len(got.DNS.ResponseRules) != 1 || got.DNS.ResponseFallback != "accept" {
+			t.Fatalf("old DNS settings leaked into new config: %+v", got.DNS)
+		}
+		if !strings.Contains(RenderConfig(got), "fallback: local") {
+			t.Fatal("missing fallback to imported upstream")
+		}
+	}
+}
+
 func TestExternalRuleSetRoutingRoundTrip(t *testing.T) {
 	for _, line := range []string{`domain(ext:"daestudio-site.dat:my_ai") -> proxy`, `dip(ext:"daestudio-ip.dat:my_ip") -> direct`} {
 		parsed, _ := ParseRoutingDSL(line)
