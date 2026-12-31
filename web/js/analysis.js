@@ -1,65 +1,190 @@
 import { apiFetch, escapeHTML as esc, formatSpeed, store } from "./store.js";
 import { openDnsQuery, openRouteLab } from "./diagnostics.js";
+import { mountUsage } from "./usage.js";
 import { icon } from "./icons.js";
 
-const points = [];
 let minutes = 5;
 const series = [
-  ["downloadBps", "下载速率", formatSpeed, "var(--primary)"],
-  ["uploadBps", "上传速率", formatSpeed, "var(--ok-text)"],
+  ["downloadBps", "下载速率", formatSpeed, "var(--usage-down)"],
+  ["uploadBps", "上传速率", formatSpeed, "var(--usage-up)"],
   ["memoryMb", "内核内存", (v) => v.toFixed(1) + " MB", "#9968e7"],
   ["activeConns", "活跃连接", String, "#d5851b"],
 ];
 
+const stride = series.length + 1;
+const maxSamples = 1500;
+
+// Contiguous timestamp + four numeric values. Grow only as the tab collects
+// samples, then overwrite the oldest slot without shifting an array.
+export class RuntimeHistory {
+  data = new Float64Array(32 * stride);
+  count = 0;
+  next = 0;
+
+  // Index from the newest record backwards.
+  offset(age) {
+    return (this.next + this.data.length - (age + 1) * stride) % this.data.length;
+  }
+
+  push(stats, now) {
+    if (this.count) {
+      const last = this.data[this.offset(0)];
+      if (now < last || now - last > 3600000) {
+        this.count = this.next = 0;
+      } else if (now - last < 1000) {
+        this.next = this.offset(0);
+        this.count--;
+      }
+    }
+    if (this.next === this.data.length && this.count < maxSamples) {
+      const data = new Float64Array(Math.min(maxSamples * stride, this.data.length * 2));
+      data.set(this.data);
+      this.data = data;
+    }
+    if (this.next === this.data.length) this.next = 0;
+    this.data[this.next++] = now;
+    for (let i = 0; i < series.length; i++) {
+      const n = stats[series[i][0]];
+      this.data[this.next++] = Number.isFinite(n) && n >= 0 ? n : NaN;
+    }
+    if (this.count < maxSamples) this.count++;
+  }
+
+  lengthSince(start) {
+    let n = 0;
+    while (n < this.count && this.data[this.offset(n)] >= start) n++;
+    return n;
+  }
+
+  plot(column, start, end, count) {
+    let peak = -1;
+    for (let i = 0; i < count; i++) {
+      const v = this.data[this.offset(i) + column];
+      if (v > peak) peak = v;
+    }
+    const scale = 65 / Math.max(1, peak);
+    const timeScale = 336 / (end - start);
+    let line = "",
+      area = "",
+      dots = "",
+      segment = "",
+      firstX,
+      lastX,
+      lastY;
+    const append = (index) => {
+      const x = (2 + (this.data[index] - start) * timeScale).toFixed(2);
+      const y = (72 - this.data[index + column] * scale).toFixed(2);
+      if (!segment) {
+        firstX = x;
+        dots += `M${x},${y}h.01`;
+      }
+      segment += (segment ? "L" : "M") + x + "," + y;
+      lastX = x;
+      lastY = y;
+    };
+    const close = () => {
+      if (!segment) return;
+      line += segment;
+      area += segment + `L${lastX},78H${firstX}Z`;
+      segment = "";
+    };
+
+    // Preserve each two-unit bucket's low and high in time order, including
+    // spikes and gaps, instead of drawing up to 1500 overlapping vertices.
+    let low, high, bucket, lastTime, previous;
+    const flush = () => {
+      if (low === undefined) return;
+      if (this.data[low] < this.data[high]) {
+        append(low);
+        append(high);
+      } else {
+        append(high);
+        if (low !== high) append(low);
+      }
+    };
+    for (let i = count - 1; i >= 0; i--) {
+      const index = this.offset(i);
+      const time = this.data[index];
+      const value = this.data[index + column];
+      if (Number.isNaN(value)) continue;
+      const slot = count <= 336 ? i : Math.floor(((time - start) * timeScale) / 2);
+      const gap = time - lastTime >= 8000;
+      if (slot !== bucket || gap) {
+        flush();
+        if (gap) close();
+        bucket = slot;
+        low = high = index;
+      } else {
+        if (value < this.data[low + column]) low = index;
+        if (value > this.data[high + column]) high = index;
+      }
+      previous = index;
+      lastTime = time;
+    }
+    flush();
+    if (segment) {
+      if (previous !== low && previous !== high) append(previous);
+      dots += `M${lastX},${lastY}h.01`;
+      close();
+    }
+    return { peak, line, area, dots };
+  }
+}
+
+const history = new RuntimeHistory();
+
 export function sampleRuntime(stats, now = Date.now()) {
-  const point = { time: now };
-  for (const [k] of series) point[k] = Number.isFinite(stats[k]) && stats[k] >= 0 ? stats[k] : null;
-  if (points.at(-1)?.time > now - 1000) points.pop();
-  points.push(point);
-  while (points.length > 1500 || points[0].time < now - 3600000) points.shift();
+  history.push(stats, now);
   const target = document.getElementById("runtime-charts");
   if (target) drawCharts(target);
+  document.getElementById("usage-panels")?.refreshUsage?.();
 }
 
-function plot(rows, start, end, key, color) {
-  const max = Math.max(1, ...rows.map((row) => row[key]));
-  let path = "",
-    last = 0,
-    dots = "";
-  for (const row of rows) {
-    const x = (2 + ((row.time - start) / (end - start)) * 336).toFixed(2);
-    const y = (72 - (65 * row[key]) / max).toFixed(2);
-    path += `${last && row.time - last < 8000 ? "L" : "M"}${x},${y}`;
-    if (!last || row.time - last >= 8000 || row === rows.at(-1))
-      dots += `<circle cx="${x}" cy="${y}" r="2.5"/>`;
-    last = row.time;
-  }
-  return `<svg viewBox="0 0 340 78" preserveAspectRatio="none" aria-hidden="true">
-    <path d="M0 8H340M0 40H340M0 72H340" stroke="var(--border)" stroke-dasharray="3 3"/>
-    <path d="${path}" stroke="${color}" vector-effect="non-scaling-stroke" stroke-width="2.2" fill="none" stroke-linejoin="round"/>
-    <g fill="${color}">${dots}</g></svg>`;
+function chartTemplate([key, name, , color]) {
+  return `<article class="panel trend-card">
+      <div class="diag-heading"><span style="color:${color}">${key === "downloadBps" ? icon("down") : key === "uploadBps" ? icon("up") : ""}${name}</span><span class="text-muted" data-peak></span></div>
+      <strong class="mono"></strong>
+      <svg viewBox="0 0 340 78" preserveAspectRatio="none" aria-hidden="true">
+        <defs><linearGradient id="shade-${key}" x2="0" y2="1">
+          <stop stop-color="${color}" stop-opacity=".23"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>
+        <path data-area fill="url(#shade-${key})"/>
+        <path d="M0 8H340M0 40H340M0 72H340" stroke="var(--border)" stroke-dasharray="3 3"/>
+        <path data-line stroke="${color}" vector-effect="non-scaling-stroke" stroke-width="2.2" fill="none" stroke-linejoin="round"/>
+        <path data-dots stroke="${color}" stroke-width="5" stroke-linecap="round" fill="none"/>
+      </svg>
+      <div class="diag-heading"><span class="text-muted mono" data-start></span>
+      <span class="text-muted mono" data-end></span></div></article>`;
 }
 
-const clock = (t) => new Date(t).toLocaleTimeString("zh-CN", { hour12: false });
+const clockFormat = new Intl.DateTimeFormat("zh-CN", {
+  hour12: false,
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+const clock = (t) => clockFormat.format(t);
 function drawCharts(target) {
-  const end = points.at(-1)?.time || Date.now();
+  const end = history.count ? history.data[history.offset(0)] : Date.now();
   const start = end - minutes * 60000;
-  const windowRows = points.filter((p) => p.time >= start);
-  target.innerHTML = series
-    .map(([k, name, format, color]) => {
-      const rows = windowRows.filter((r) => r[k] !== null);
-      const peak = rows.length ? format(Math.max(...rows.map((r) => r[k]))) : "—";
-      const value = windowRows.at(-1)?.[k];
-      return `<article class="panel trend-card">
-      <div class="diag-heading"><span style="color:${color}">${name}</span><span class="text-muted">峰值 ${peak}</span></div>
-      <strong class="mono">${value == null ? "—" : format(value)}</strong>
-      ${plot(rows, start, end, k, color)}
-      <div class="diag-heading"><span class="text-muted mono">${clock(start)}</span>
-      <span class="text-muted mono">${clock(end)}</span></div></article>`;
-    })
-    .join("");
+  const count = history.lengthSince(start);
+  const first = clock(start),
+    last = clock(end);
+  if (!target.firstElementChild) target.innerHTML = series.map(chartTemplate).join("");
+  for (let i = 0; i < series.length; i++) {
+    const card = target.children[i];
+    const format = series[i][2];
+    const { peak, line, area, dots } = history.plot(i + 1, start, end, count);
+    const current = count ? history.data[history.offset(0) + i + 1] : NaN;
+    card.querySelector("[data-peak]").textContent = "峰值 " + (peak < 0 ? "—" : format(peak));
+    card.querySelector("strong").textContent = Number.isNaN(current) ? "—" : format(current);
+    card.querySelector("[data-area]").setAttribute("d", area);
+    card.querySelector("[data-line]").setAttribute("d", line);
+    card.querySelector("[data-dots]").setAttribute("d", dots);
+    card.querySelector("[data-start]").textContent = first;
+    card.querySelector("[data-end]").textContent = last;
+  }
   document.getElementById("sample-note").textContent =
-    `${store.stats.mockMode ? "预览数据 · " : ""}当前页面采集 ${windowRows.length} 次，空白处没有样本。`;
+    `${store.stats.mockMode ? "预览数据 · " : ""}当前页面采集 ${count} 次，空白处没有样本。`;
 }
 
 export function recentFlows(devices, meta) {
@@ -191,6 +316,7 @@ export function renderAnalysis(root, actions) {
       <div class="seg-tabs">${[1, 5, 15, 60].map((n) => `<button class="seg-tab ${minutes === n ? "active" : ""}" aria-pressed="${minutes === n}" data-window="${n}">${n === 60 ? "1 小时" : n + " 分钟"}</button>`).join("")}</div>
     </div></div>
     <div id="runtime-charts"></div>
+    <div id="usage-panels"><div class="panel panel-pad text-muted">正在读取用量…</div></div>
     ${store.honkAvailable ? '<div id="honk-status" class="panel panel-pad"></div>' : ""}
     <section class="panel panel-pad" id="recent-flows">
       <div class="diag-heading"><h2 class="panel-title">近期连接 <span class="tag" id="flow-total">—</span></h2>
@@ -217,6 +343,7 @@ export function renderAnalysis(root, actions) {
   );
   root.querySelector("#analysis-dns").onclick = () => openDnsQuery(actions);
   root.querySelector("#analysis-trace").onclick = () => openRouteLab(actions);
+  mountUsage(root.querySelector("#usage-panels"), actions);
   renderFlowList(root.querySelector("#recent-flows"), actions);
   if (store.honkAvailable) showHonk(root.querySelector("#honk-status"));
 }

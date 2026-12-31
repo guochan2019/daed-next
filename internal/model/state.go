@@ -29,6 +29,7 @@ type ClientMeta struct {
 
 // AppState represents the complete persisted configuration & runtime metadata of daed-next.
 type AppState struct {
+	UsageMode          string         `json:"usageMode,omitempty"`
 	IPv6Proxy          bool           `json:"ipv6Proxy"`
 	IPv6Mode           string         `json:"ipv6Mode,omitempty"`
 	DirectWithoutNodes bool           `json:"directWithoutNodes,omitempty"`

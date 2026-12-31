@@ -67,6 +67,8 @@ type Manager struct {
 	logMinOffset    int64
 
 	lastNetSample   time.Time
+	wanIface        string
+	lastIface       string
 	lastRxBytes     int64
 	lastTxBytes     int64
 	lastUpBps       int64
@@ -855,37 +857,41 @@ func (m *Manager) ClearLogs() error {
 
 func (m *Manager) sampleBandwidthUnlocked() (int64, int64) {
 	m.tickSeq++
-	if runtime.GOOS == "linux" {
-		rx, tx, ok := readLinuxNetDev()
-		now := time.Now()
-		if ok {
-			if !m.lastNetSample.IsZero() {
-				dt := now.Sub(m.lastNetSample).Seconds()
-				if dt < 0.8 {
-					return m.lastUpBps, m.lastDownBps
-				}
-				downBps := int64(float64(rx-m.lastRxBytes) / dt)
-				upBps := int64(float64(tx-m.lastTxBytes) / dt)
-				if downBps < 0 {
-					downBps = 0
-				}
-				if upBps < 0 {
-					upBps = 0
-				}
-				m.lastRxBytes = rx
-				m.lastTxBytes = tx
-				m.lastUpBps = upBps
-				m.lastDownBps = downBps
-				m.lastNetSample = now
-				m.totalRx += int64(float64(downBps) * dt)
-				m.totalTx += int64(float64(upBps) * dt)
-				return upBps, downBps
-			}
-			m.lastRxBytes = rx
-			m.lastTxBytes = tx
-			m.lastNetSample = now
+	if !m.mockMode {
+		// Several panels and service actions may request the same sample.
+		// Check the existing rate window before opening any procfs files.
+		if !m.lastNetSample.IsZero() && time.Since(m.lastNetSample) < 800*time.Millisecond {
+			return m.lastUpBps, m.lastDownBps
+		}
+		iface, rx, tx, ok := readLinuxNetDev(m.wanIface)
+		if !ok {
+			m.lastNetSample = time.Time{}
 			return 0, 0
 		}
+		if m.lastIface != iface {
+			m.lastNetSample = time.Time{}
+			m.lastIface = iface
+		}
+		now := time.Now()
+		if !m.lastNetSample.IsZero() {
+			dt := now.Sub(m.lastNetSample).Seconds()
+			received, sent := max(0, rx-m.lastRxBytes), max(0, tx-m.lastTxBytes)
+			downBps := int64(float64(received) / dt)
+			upBps := int64(float64(sent) / dt)
+			m.lastRxBytes = rx
+			m.lastTxBytes = tx
+			m.lastUpBps = upBps
+			m.lastDownBps = downBps
+			m.lastNetSample = now
+			m.totalRx += received
+			m.totalTx += sent
+			return upBps, downBps
+		}
+		m.lastRxBytes = rx
+		m.lastTxBytes = tx
+		m.lastNetSample = now
+		m.lastUpBps, m.lastDownBps = 0, 0
+		return 0, 0
 	}
 	if !m.running {
 		return 0, 0
@@ -980,58 +986,6 @@ func detectActiveConns(running, mock bool, seq int64) int {
 		return 38 + int(seq%19)
 	}
 	return 0
-}
-
-func readLinuxNetDev() (int64, int64, bool) {
-	b, err := os.ReadFile("/proc/net/dev")
-	if err != nil {
-		return 0, 0, false
-	}
-	wanIface := detectDefaultRouteIface()
-	var rxTotal, txTotal int64
-	for _, line := range strings.Split(string(b), "\n") {
-		idx := strings.Index(line, ":")
-		if idx <= 0 {
-			continue
-		}
-		iface := strings.TrimSpace(line[:idx])
-		fields := strings.Fields(line[idx+1:])
-		if len(fields) < 9 {
-			continue
-		}
-		rx, _ := strconv.ParseInt(fields[0], 10, 64)
-		tx, _ := strconv.ParseInt(fields[8], 10, 64)
-		if wanIface != "" && iface == wanIface {
-			return rx, tx, true
-		}
-		if isVirtualOrBridgeIface(iface) {
-			continue
-		}
-		rxTotal += rx
-		txTotal += tx
-	}
-	return rxTotal, txTotal, true
-}
-
-func detectDefaultRouteIface() string {
-	b, err := os.ReadFile("/proc/net/route")
-	if err != nil {
-		return ""
-	}
-	for i, line := range strings.Split(string(b), "\n") {
-		if i == 0 {
-			continue
-		}
-		fields := strings.Fields(line)
-		// Destination == 00000000 and RTF_UP (0x1) set
-		if len(fields) >= 4 && fields[1] == "00000000" {
-			flags, err := strconv.ParseUint(fields[3], 16, 32)
-			if err == nil && (flags&0x1) != 0 {
-				return fields[0]
-			}
-		}
-	}
-	return ""
 }
 
 func isVirtualOrBridgeIface(iface string) bool {

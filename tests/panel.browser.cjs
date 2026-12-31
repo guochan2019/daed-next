@@ -18,6 +18,7 @@ const replies = {
   rulesets: { ok: true, ruleSets: [], files: [] },
   connectivity: { targets: [] },
   stats: {},
+  usage: {ok:true, mode:"preview", mock:true, day:{date:"2026-12-31",hour:0,known:false,hours:Array(24).fill({known:false,download:0,upload:0})}},
 };
 let browser;
 before(async () => { browser = await chromium.launch({ channel: "chrome" }); });
@@ -628,4 +629,58 @@ test("optional Honk summary is fetched on demand with missing data distinct from
   assert.match(await page.innerText("#honk-status"),/CPU\s*—/);
   await page.click("#honk-status summary");
   assert.match(await page.innerText("#honk-status"),/<test>/);
+});
+
+test("usage charts show real group counters, missing hours and keep selection after reordering", async t => {
+  const page = await panel(t);
+  const usage = {ok:true,source:"pppoe-wan",mode:"full",day:{
+    date:"2026-12-31",known:true,partial:false,hour:10,upload:25,download:75,yesterdayAtTime:80,
+    hours:Array.from({length:24},(_,i)=>({known:i<10,upload:i===5?25:0,download:i===5?75:0}))
+  },core:{since:"2026-12-01T12:00:00Z",directStatus:"active",outbounds:[
+    {name:"direct",upload:0,download:47,failures:0},
+    {name:"<edge>",upload:3,download:50,failures:4}
+  ]}};
+  await page.route(origin+"/api/v1/usage", r=>r.fulfill({json:usage}));
+  await page.route(origin+"/api/v1/clients", r=>r.fulfill({json:{ok:true,clients:[]}}));
+  await page.click('[data-tab="analysis"]');
+  await page.waitForSelector(".usage-row");
+  assert.equal(await page.locator(".usage-bar").count(),24);
+  assert.match(await page.innerText(".usage-legend"),/<edge>\s*4 次失败/);
+  assert.match(await page.innerText(".usage-summary"),/代理 53% · 直连 47%/);
+  assert.match(await page.innerText(".usage-totals"),/\+25.0%/);
+  await page.locator('[data-hour="5"]').click();
+  assert.match(await page.innerText(".usage-key"),/05:00.*下载 75 B.*上传 25 B/);
+  await page.locator(".usage-row").first().click();
+  usage.core.outbounds[0].download=800;
+  usage.core.directStatus="partial";
+  await page.locator("#usage-panels").evaluate(el=>el.refreshUsage(true));
+  assert.match(await page.innerText(".usage-ring"),/<edge>/);
+  assert.match(await page.innerText(".usage-key"),/05:00/);
+  await page.mouse.move(0,0);
+  await page.locator(".usage-row").last().click();
+  assert.match(await page.innerText(".usage-summary"),/不完整/);
+  await page.locator('[data-hour="15"]').click();
+  assert.match(await page.innerText(".usage-key"),/尚未到达/);
+});
+
+test("outbound monitoring only changes after explicit save and never triggers a reload", async t => {
+  const page = await panel(t, {}, {stats:{mockMode:false,coreInstalled:true,running:true}});
+  const requests = [];
+  await page.route(origin+"/api/v1/usage", r=>r.fulfill({json:{...replies.usage,mock:false,mode:""}}));
+  await page.route(origin+"/api/v1/clients", r=>r.fulfill({json:{ok:true,clients:[]}}));
+  await page.route(origin+"/api/v1/state", r=>{
+    const body = r.request().postDataJSON();
+    requests.push(body);
+    return r.fulfill({json:{ok:true,state:{...body.state,usageMode:body.usageMode}}});
+  });
+  await page.click('[data-tab="analysis"]');
+  await page.click("[data-usage-settings]");
+  assert.equal(await page.isDisabled("#usage-save"),true);
+  await page.check('input[name="usage-mode"][value="full"]');
+  assert.equal(requests.length,0);
+  await page.click("#usage-save");
+  await page.waitForSelector("#modal-overlay.hidden",{state:"attached"});
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].usageMode,"full");
+  assert.equal(requests[0].apply,false);
 });

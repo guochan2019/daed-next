@@ -64,6 +64,7 @@ func probeFingerprint(n model.Node) [32]byte {
 }
 
 type Server struct {
+	usage            usageMonitor
 	endpointMu       sync.Mutex
 	endpointRevision string
 	endpointRefresh  time.Time
@@ -124,6 +125,7 @@ func NewServer(statePath, daeBin string, mockMode bool, mgr *daemon.Manager, web
 			go s.runStartupEnvBootstrap()
 		}
 		s.syncTrackedEndpoints()
+		s.initUsage()
 		go s.runSubscriptionScheduler()
 		go s.runGeoDataScheduler()
 		go s.runRuleSetScheduler()
@@ -183,7 +185,9 @@ func (s *Server) syncTrackedEndpoints() {
 			Port: uint16(n.Port),
 		})
 	}
+	wan := s.state.Global.WanInterface
 	s.mu.RUnlock()
+	s.mgr.SetUsageWAN(wan)
 	s.mgr.SyncNodeEndpoints(targets)
 	s.endpointRevision = revision
 	// Recheck the one-minute DNS TTL without rebuilding targets on every poll.
@@ -399,6 +403,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/clients/meta", s.withAuth(s.withChange(s.handleClientMeta)))
 	mux.HandleFunc("GET /api/v1/clients", s.withAuth(s.handleClients))
 	mux.HandleFunc("GET /api/v1/stats", s.withAuth(s.handleStats))
+	mux.HandleFunc("GET /api/v1/usage", s.withAuth(s.handleUsage))
 	mux.HandleFunc("GET /api/v1/doctor", s.withAuth(s.handleDoctor))
 	mux.HandleFunc("POST /api/v1/core/admin", s.withAuth(s.withChange(s.handleCoreAdmin)))
 	mux.HandleFunc("GET /api/v1/core/update", s.withAuth(s.handleCoreCheck))
@@ -1202,6 +1207,7 @@ func subscriptionConflict(sub model.Subscription) string {
 
 func (s *Server) handleSaveState(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		UsageMode      *string        `json:"usageMode"`
 		State          model.AppState `json:"state"`
 		Apply          bool           `json:"apply"`
 		SwitchOutbound bool           `json:"switchOutbound"`
@@ -1216,10 +1222,18 @@ func (s *Server) handleSaveState(w http.ResponseWriter, r *http.Request) {
 	// Snapshots are server-owned. A stale or metadata-only client list
 	// cannot erase their bodies or inject new entries during a normal save.
 	req.State.Snapshots = s.state.Snapshots
+	req.State.UsageMode = s.state.UsageMode
 	s.mu.RUnlock()
 	if req.State.Revision != revision {
 		writeJSON(w, 409, map[string]any{"ok": false, "error": "配置已在其他页面或后台更新。当前编辑已保留，请备份编辑内容后刷新页面重新修改。"})
 		return
+	}
+	if req.UsageMode != nil && *req.UsageMode != req.State.UsageMode {
+		if err := s.changeUsageMode(*req.UsageMode, req.Apply); err != nil {
+			writeJSON(w, 422, map[string]string{"error": err.Error()})
+			return
+		}
+		req.State.UsageMode = *req.UsageMode
 	}
 	s.saveCandidate(w, req.State, req.Apply, req.SwitchOutbound)
 }
@@ -1765,6 +1779,7 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	newState.Auth = previous.Auth
+	newState.UsageMode = previous.UsageMode
 	newState.UpdateRepo = previous.UpdateRepo
 	newState.GeoData = previous.GeoData
 	newState.RuleSets = previous.RuleSets
@@ -1946,6 +1961,7 @@ func (s *Server) handleRestoreSnapshot(w http.ResponseWriter, r *http.Request) {
 		restored.Snapshots = previous.Snapshots
 	}
 
+	restored.UsageMode = previous.UsageMode
 	normalizeSubscriptionTags(&restored)
 	if err := s.validateOutbounds(restored); err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})

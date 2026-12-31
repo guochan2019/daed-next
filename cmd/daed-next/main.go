@@ -9,7 +9,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	daednext "daed-next"
@@ -124,7 +126,29 @@ func main() {
 		}
 	}
 	httpServer := &http.Server{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
-	if err := httpServer.ListenAndServe(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.RunUsage(ctx)
+	}()
+	served := make(chan error, 1)
+	go func() { served <- httpServer.ListenAndServe() }()
+	var err error
+	select {
+	case err = <-served:
+		stop()
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err = httpServer.Shutdown(shutdown); err != nil {
+			log.Printf("关闭面板 HTTP 服务失败: %v", err)
+		}
+		err = <-served
+	}
+	<-done
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("server error: %v", err)
 	}
 }

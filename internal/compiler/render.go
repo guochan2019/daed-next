@@ -949,7 +949,19 @@ func renderConfig(st model.AppState, p *UCIPolicy, legacyOrder bool) string {
 	}
 	b.WriteString("}\n")
 
+	if file := UsageInclude(st.UsageMode); file != "" {
+		b.WriteString("\ninclude {\n    " + file + "\n}\n")
+	}
 	return b.String()
+}
+
+// Only fixed names are interpolated into the dae include directive.
+func UsageInclude(mode string) string {
+	switch mode {
+	case "relay", "full":
+		return "daestudio-usage-" + mode + ".dae"
+	}
+	return ""
 }
 
 var validDNSHostRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$`)

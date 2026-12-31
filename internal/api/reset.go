@@ -33,6 +33,7 @@ func pruneResetBackups(dir string, keep int) {
 func resetDefaults(previous model.AppState) model.AppState {
 	next := model.ProductionDefaults()
 	next.Auth = previous.Auth
+	next.UsageMode = previous.UsageMode
 	next.UpdateRepo = previous.UpdateRepo
 	next.GeoData = previous.GeoData
 	next.RuleSets = previous.RuleSets

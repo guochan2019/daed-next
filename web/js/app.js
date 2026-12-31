@@ -130,7 +130,7 @@ async function loadBootstrap() {
       if (result) measurements.set(node.id, { ...result, uri: node.uri });
     }
     observeNodeHealth(store.state, measurement);
-    store.panelVersion = data.panelVersion || store.panelVersion || "v2.2.0";
+    store.panelVersion = data.panelVersion || store.panelVersion || "v2.2.1";
     store.updateRepo = data.updateRepo ?? store.state?.updateRepo ?? "";
     store.geoDataStatus = data.geoDataStatus || store.geoDataStatus;
     store.configDae = data.configDae || "";
@@ -345,7 +345,7 @@ function syncApplyControls() {
   btn.textContent = store.applying ? "应用中…" : "保存并应用";
 }
 
-async function saveState(applyReload = true, candidate = store.state, outbound = "") {
+async function saveState(applyReload = true, candidate = store.state, outbound = "", usageMode = undefined) {
   if (!candidate || store.applying) return false;
   const name = document.getElementById("g-name");
   if (name && !name.reportValidity()) return false;
@@ -361,19 +361,19 @@ async function saveState(applyReload = true, candidate = store.state, outbound =
   }
   store.applying = true;
   syncApplyControls();
-  setApplyStatus(outbound ? "正在切换到「" + outbound + "」，等待 dae 确认…" : "正在校验并应用配置…", "pending");
+  setApplyStatus(usageMode !== undefined ? "正在校验并保存统计设置…" : outbound ? "正在切换到「" + outbound + "」，等待 dae 确认…" : "正在校验并应用配置…", "pending");
   try {
     const res = await apiFetch("/api/v1/state", {
       method: "POST",
       timeoutMs: 145000,
-      body: JSON.stringify({ state: candidate, apply: applyReload, switchOutbound: Boolean(outbound) }),
+      body: JSON.stringify({ state: candidate, apply: applyReload, switchOutbound: Boolean(outbound), usageMode }),
     });
     if (!res.ok) throw new Error(res.error || res.reloadErr || res.message || "配置应用失败");
     store.state = normalizeState(res.state || candidate);
     if (res.configDae) store.configDae = res.configDae;
     if (res.stats) store.stats = res.stats;
     saveBaseline();
-    const message = res.notice || (outbound ? "已切换到「" + outbound + "」" : applyReload ? "配置已应用" : "配置已保存");
+    const message = usageMode !== undefined ? "统计设置已保存。请在概览停止并重新启动 dae 后生效。" : res.notice || (outbound ? "已切换到「" + outbound + "」" : applyReload ? "配置已应用" : "配置已保存");
     setApplyStatus(message, "success");
     toast(message, "success");
     syncHeader();
@@ -614,7 +614,7 @@ function renderPage() {
       renderClients(root, checkDirtyState);
       break;
     case "analysis":
-      renderAnalysis(root,{openModal,closeModal});
+      renderAnalysis(root,{openModal,closeModal,saveUsage: (mode) => saveState(false, store.state, "", mode)});
       break;
     case "proxies":
       renderProxiesAndSubs(root);
@@ -3733,9 +3733,9 @@ function renderSysLogs(container) {
           <div>
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="panel-title">DaeStudio 面板更新</span>
-              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.2.0")}</span>
+              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.2.1")}</span>
             </div>
-            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.2.0")} · 支持在线检测与 SHA-256 校验升级</div>
+            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.2.1")} · 支持在线检测与 SHA-256 校验升级</div>
           </div>
           <div class="toolbar">
             <a id="panel-release-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">发行说明</a>

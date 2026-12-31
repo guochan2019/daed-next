@@ -30,7 +30,7 @@ docker load -i daestudio-docker-amd64.tar.gz
 docker run -d --name daestudio --restart unless-stopped \
   --privileged --network host --ulimit memlock=-1:-1 \
   -v /sys/fs/bpf:/sys/fs/bpf -v daestudio-config:/etc/dae \
-  daestudio:v2.2.0-amd64
+  daestudio:v2.2.1-amd64
 ```
 
 容器使用宿主网络并有权修改宿主机的网络规则。请先停止同机其他 dae 实例。面板默认监听宿主机 `127.0.0.1:2023`，可通过 SSH 端口转发访问。升级时重新加载镜像并用原配置卷重建容器。删除容器用 `docker rm -f daestudio`，确认丢弃全部配置后再执行 `docker volume rm daestudio-config`。
@@ -48,7 +48,7 @@ docker run -d --name daestudio --restart unless-stopped \
 旧版本缺少本地脚本，或已经单独卸掉面板时，可下载固定版本脚本执行彻底卸载：
 
 ```sh
-f="$(mktemp)" && curl -fL https://github.com/skylink9119/DaeStudio/releases/download/v2.2.0/uninstall.sh -o "$f" && sh "$f" purge --yes
+f="$(mktemp)" && curl -fL https://github.com/skylink9119/DaeStudio/releases/download/v2.2.1/uninstall.sh -o "$f" && sh "$f" purge --yes
 ```
 
 
@@ -137,6 +137,22 @@ v2.2.0 减少了大订阅生成配置、校验策略组和轮询连接时的重�
 - **DNS 查询** 在面板所在主机查询指定域名的 A 或 AAAA 记录，支持系统解析器及已保存的 dae 本机 DNS 监听。点击返回的地址旁的「模拟分流」可继续排查。最多 12 条查询保留在当前页面，可随时清空。本地预览不发送 DNS 查询。
 - **健康优选** 使用当前页面最近 10 分钟内每节点最多 10 次同类测速。最近一次异常的节点不参与推荐。代理 HTTP 结果优先于入口探测，候补会避开相同入口地址和端口。点击「选用」才固定出口。该功能不会更改 dae 的自动选路算法。
 - TCP 入口测速按地址族交错尝试至多 6 个已验证的地址，每个节点最多 2 个并发尝试。有效结果返回后会取消其余尝试。QUIC 仍逐个尝试。
+
+### 出口流量与今日用量
+
+「运行分析」里的下载、上传趋势复用现有速率采样。蓝绿色代表下载，橙色代表上传。选择环形图旁的出口，可查看该出口的上下行字节数和错误次数。点按小时柱可查看该时段的上下行，再次点按取消选择。预览模式使用示例数据。
+
+**今日用量** 按路由器本地时间，读取单个 WAN 接口的累计字节数。显式配置一个 WAN 时使用该接口，自动模式或多 WAN 配置选择可用的低跃点数默认路由，优先 IPv4，其次 IPv6，不汇总所有网卡。关闭浏览器后，面板服务仍每分钟采样。从 v2.2.1 起，面板按小时复用昨天的分钟计数。只有当前小时使用完整的 64 位数组，其余时段按需紧凑保存，空闲小时不分配额外存储。通常每 15 分钟写入面板数据目录中的 `usage-daily.json`，正常退出时再保存一次。计数器重置、更换接口或超过 20 分钟的采样空缺会重新建立基线。斜纹表示已过时段缺少采样。今日或昨日同期数据不完整时，比较栏显示「—」。
+
+**出口流量** 读取 [dae v2.1.3 的原生统计接口](https://github.com/daeuniverse/dae/blob/v2.1.3/docs/en/development/api.md#runtime-summary-and-per-outbound-counters)，默认关闭。启用步骤如下。
+
+1. 先保存已有草稿，在「运行分析 → 出口流量 → 启用统计」选取模式。「仅用户态转发」不会统计内核绕过代理的直连流量。「转发与内核直连」会额外挂载 eBPF 观察器，增加逐包处理开销。
+2. 保存设置。面板只在本机配置 `127.0.0.1:19527`，使用随机令牌并关闭 API 的配置写入功能。令牌保存在主配置同目录下的 `daestudio-usage-relay.dae` 或 `daestudio-usage-full.dae`，权限为 `0600`。导出的主配置只包含引用，迁移时需单独备份对应私有文件。
+3. 在「概览」停止并重新启动 dae，期间连接会短暂中断。热重载无法更改监听配置。切换模式或关闭统计后同样需要重启。
+
+出口按 dae 进程累计，热重载保留计数，重启后重新开始。失败数来自出口错误计数。代理按有效负载计量，内核直连按可观测链路字节估算，部分首包及非 TCP/UDP 流量可能未计入。出口汇总与 WAN 总量的时间范围和计量方式不同。仅在直连观察器正常挂载时显示整体代理和直连占比。
+
+已有独立配置的本机 dae API 时，可为面板进程设置 `DAESTUDIO_DAE_ADDR` 和 `DAESTUDIO_DAE_TOKEN`。地址仅限带端口的数字回环地址。此选项只指定统计读取来源，需自行维护 dae 监听配置。
 
 ### 已运行 Honk 的主机（可选）
 
