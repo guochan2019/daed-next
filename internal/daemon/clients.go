@@ -330,6 +330,11 @@ func (s *clientSample) scan(r io.Reader, prev clientSample) {
 	}
 	if lines == maxLines || scanner.Err() != nil {
 		for key, old := range prev.flows {
+			// Keep the newest sample first. Repeated truncated scans must
+			// not accumulate stale flows beyond the scanner's own limit.
+			if len(s.flows) >= maxLines {
+				break
+			}
 			client, _ := s.flowClient(key.origSrc, key.origDst)
 			if _, seen := s.flows[key]; !seen && client.IsValid() {
 				s.flows[key] = old

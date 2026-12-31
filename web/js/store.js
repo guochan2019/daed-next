@@ -10,7 +10,7 @@ export const store = {
   token: (() => { try { return localStorage.getItem("daed_next_token") || ""; } catch { return ""; } })(),
 
   state: null,
-  panelVersion: "v2.1.3",
+  panelVersion: "v2.2.0",
   updateRepo: "",
   geoDataStatus: null,
   geoUpdating: false,

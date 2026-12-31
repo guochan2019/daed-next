@@ -64,11 +64,17 @@ func probeFingerprint(n model.Node) [32]byte {
 }
 
 type Server struct {
-	probes map[string]cachedProbe // guarded by mu; never persisted
+	endpointMu       sync.Mutex
+	endpointRevision string
+	endpointRefresh  time.Time
+	probes           map[string]cachedProbe // guarded by mu; never persisted
 
 	ruleFetch           ruleSetFetcher
 	ruleRetryAfter      map[string]time.Time // guarded by changeMu, automatic retries only
 	probeMu             sync.Mutex
+	traceMu             sync.Mutex
+	dnsQueryMu          sync.Mutex
+	honkMu              sync.Mutex
 	uciPolicy           atomic.Pointer[compiler.UCIPolicy]
 	initErr             error
 	loginWindow         time.Time
@@ -150,7 +156,14 @@ func (s *Server) runStartupEnvBootstrap() {
 }
 
 func (s *Server) syncTrackedEndpoints() {
+	s.endpointMu.Lock()
+	defer s.endpointMu.Unlock()
 	s.mu.RLock()
+	revision := s.state.Revision
+	if revision != "" && revision == s.endpointRevision && time.Now().Before(s.endpointRefresh) {
+		s.mu.RUnlock()
+		return
+	}
 	enabledSubs := make(map[string]bool, len(s.state.Subscriptions))
 	for _, sub := range s.state.Subscriptions {
 		if sub.Enabled {
@@ -172,6 +185,9 @@ func (s *Server) syncTrackedEndpoints() {
 	}
 	s.mu.RUnlock()
 	s.mgr.SyncNodeEndpoints(targets)
+	s.endpointRevision = revision
+	// Recheck the one-minute DNS TTL without rebuilding targets on every poll.
+	s.endpointRefresh = time.Now().Add(15 * time.Second)
 }
 
 func (s *Server) InitError() error { return s.initErr }
@@ -197,10 +213,12 @@ func (s *Server) initialState() model.AppState {
 }
 
 func (s *Server) loadOrInitState() error {
-	b, err := os.ReadFile(s.statePath)
+	file, err := os.Open(s.statePath)
 	if err == nil {
 		var st model.AppState
-		if json.Unmarshal(b, &st) == nil && st.Version != "" {
+		readErr := readPanelState(file, &st)
+		file.Close()
+		if readErr == nil && st.Version != "" {
 			// Auto-upgrade & normalize any legacy Shadowrocket URIs in existing state.json
 			upgraded := normalizeSubscriptionTags(&st)
 			for i, n := range st.Nodes {
@@ -275,6 +293,7 @@ func (s *Server) loadOrInitState() error {
 						ConfigDAE: string(existingBytes),
 					},
 				}
+				fresh.Snapshots[0] = new(model.SnapshotPacker).Compact(fresh.Snapshots[0])
 				s.state = fresh
 				cfg := s.renderConfig(s.state)
 				if err := s.writeInitialConfig(cfg); err != nil {
@@ -294,7 +313,7 @@ func (s *Server) loadOrInitState() error {
 					},
 				}
 			}
-			snapState := imported.Clone()
+			snapState := imported
 			snapState.Auth = model.AuthConfig{}
 			snapState.Snapshots = nil
 			snapBytes, _ := json.Marshal(snapState)
@@ -307,6 +326,7 @@ func (s *Server) loadOrInitState() error {
 					StateJSON: string(snapBytes),
 				},
 			}
+			imported.Snapshots[0] = new(model.SnapshotPacker).Compact(imported.Snapshots[0])
 			s.state = imported
 			return s.persistStateUnlocked()
 		}
@@ -321,6 +341,7 @@ func (s *Server) loadOrInitState() error {
 				ConfigDAE: string(existingBytes),
 			},
 		}
+		fallbackState.Snapshots[0] = new(model.SnapshotPacker).Compact(fallbackState.Snapshots[0])
 		s.state = fallbackState
 		return s.persistStateUnlocked()
 	} else if err != nil && !os.IsNotExist(err) {
@@ -357,11 +378,7 @@ func (s *Server) persistStateModeUnlocked(bumpRevision bool) (resultErr error) {
 	if err := os.MkdirAll(filepath.Dir(s.statePath), 0o755); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(s.state, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := daemon.WritePrivateFile(s.statePath, b); err != nil {
+	if err := writePanelState(s.statePath, s.state); err != nil {
 		s.state.Revision = oldRevision
 		return err
 	}
@@ -397,6 +414,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/geodata/config", s.withAuth(s.withChange(s.handleGeoDataSaveConfig)))
 	mux.HandleFunc("POST /api/v1/geodata/update", s.withAuth(s.handleGeoDataUpdate))
 	mux.HandleFunc("GET /api/v1/connectivity", s.withAuth(s.handleConnectivity))
+	mux.HandleFunc("GET /api/v1/honk/summary", s.withAuth(s.handleHonkSummary))
 	mux.HandleFunc("POST /api/v1/settings/reset", s.withAuth(s.withChange(s.handleResetDefaults)))
 	mux.HandleFunc("POST /api/v1/state", s.withAuth(s.withChange(s.handleSaveState)))
 	mux.HandleFunc("POST /api/v1/config/render", s.withAuth(s.handleConfigRender))
@@ -407,6 +425,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/nodes/probe", s.withAuth(s.handleNodesProbe))
 	mux.HandleFunc("POST /api/v1/config/import", s.withAuth(s.withChange(s.handleConfigImport)))
 	mux.HandleFunc("POST /api/v1/routing/parse-dsl", s.withAuth(s.handleParseRoutingDSL))
+	mux.HandleFunc("POST /api/v1/routing/trace", s.withAuth(s.handleRoutingTrace))
+	mux.HandleFunc("POST /api/v1/dns/query", s.withAuth(s.handleDNSQuery))
 	mux.HandleFunc("POST /api/v1/dns/parse-dsl", s.withAuth(s.handleParseDNSDSL))
 	mux.HandleFunc("POST /api/v1/snapshots", s.withAuth(s.withChange(s.handleCreateSnapshot)))
 	mux.HandleFunc("POST /api/v1/snapshots/delete", s.withAuth(s.withChange(s.handleDeleteSnapshot)))
@@ -480,9 +500,7 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, limit int64, dst any
 func clientState(st model.AppState) model.AppState {
 	out := st.Clone()
 	out.Auth.PasswordHash = ""
-	for i := range out.Snapshots {
-		out.Snapshots[i].StateJSON = ""
-	}
+	out.Snapshots = snapshotList(out.Snapshots)
 	return out
 }
 
@@ -800,7 +818,7 @@ func (s *Server) handleAuthUpdate(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	s.syncTrackedEndpoints()
 	s.mu.RLock()
-	st := s.state.Clone()
+	st := clientState(s.state)
 	probeResults := make([]prober.Result, 0, len(s.probes))
 	for _, n := range st.Nodes {
 		if cached, ok := s.probes[n.ID]; ok && cached.fingerprint == probeFingerprint(n) {
@@ -817,9 +835,10 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"state":         clientState(st),
+		"state":         st,
 		"revision":      st.Revision,
 		"pendingApply":  pendingApply,
+		"honkAvailable": honkConfigured() && !s.mockMode,
 		"probeResults":  probeResults,
 		"panelVersion":  daemon.PanelVersion,
 		"updateRepo":    daemon.EffectiveUpdateRepo(st.UpdateRepo),
@@ -1081,26 +1100,6 @@ func (s *Server) handlePanelInstall(w http.ResponseWriter, r *http.Request) {
 	}()
 }
 
-func mergeSnapshotPayloads(next, prev []model.Snapshot) []model.Snapshot {
-	if len(next) == 0 {
-		return next
-	}
-	byID := make(map[string]string, len(prev))
-	for _, sn := range prev {
-		if sn.ID != "" && sn.StateJSON != "" {
-			byID[sn.ID] = sn.StateJSON
-		}
-	}
-	out := make([]model.Snapshot, len(next))
-	copy(out, next)
-	for i := range out {
-		if out[i].StateJSON == "" {
-			out[i].StateJSON = byID[out[i].ID]
-		}
-	}
-	return out
-}
-
 func (s *Server) handleConfigRender(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		State model.AppState `json:"state"`
@@ -1214,6 +1213,9 @@ func (s *Server) handleSaveState(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.RLock()
 	revision := s.state.Revision
+	// Snapshots are server-owned. A stale or metadata-only client list
+	// cannot erase their bodies or inject new entries during a normal save.
+	req.State.Snapshots = s.state.Snapshots
 	s.mu.RUnlock()
 	if req.State.Revision != revision {
 		writeJSON(w, 409, map[string]any{"ok": false, "error": "配置已在其他页面或后台更新。当前编辑已保留，请备份编辑内容后刷新页面重新修改。"})
@@ -1276,9 +1278,13 @@ func newlyBlockedDevices(previous, candidate model.RoutingConfig) map[string]boo
 
 func (s *Server) saveCandidate(w http.ResponseWriter, state model.AppState, apply, switchOutbound bool) bool {
 	s.mu.RLock()
-	previous := s.state.Clone()
+	// The caller owns the decoded or reset candidate. Validation only needs
+	// metadata and routing from the previous state, never its node list.
+	previous := s.state
+	previous.Nodes = nil
+	previous = previous.Clone()
 	s.mu.RUnlock()
-	candidate := state.Clone()
+	candidate := state
 	if strings.TrimSpace(candidate.Version) == "" {
 		candidate.Version = defaultString(previous.Version, "2.0.0")
 	}
@@ -1314,9 +1320,8 @@ func (s *Server) saveCandidate(w http.ResponseWriter, state model.AppState, appl
 	candidate.UpdateRepo = previous.UpdateRepo
 	candidate.GeoData = previous.GeoData
 	candidate.RuleSets = previous.RuleSets
-	candidate.Snapshots = mergeSnapshotPayloads(candidate.Snapshots, previous.Snapshots)
 	if len(candidate.Snapshots) > 20 {
-		candidate.Snapshots = candidate.Snapshots[:20]
+		candidate.Snapshots = append([]model.Snapshot(nil), candidate.Snapshots[:20]...)
 	}
 	if err := s.validateOutbounds(candidate); err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"ok": false, "error": err.Error()})
@@ -1354,7 +1359,7 @@ func (s *Server) saveCandidate(w http.ResponseWriter, state model.AppState, appl
 	}
 
 	s.mu.Lock()
-	livePrev := s.state.Clone()
+	livePrev := s.state
 	candidate.ClientMeta = livePrev.ClientMeta
 	candidate.Auth = livePrev.Auth
 	candidate.UpdateRepo = livePrev.UpdateRepo
@@ -1859,9 +1864,9 @@ func (s *Server) handleCreateSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	previous := s.state.Clone()
-	cfg := s.renderConfig(previous)
-	snapState := previous.Clone()
+	previous := s.state.Snapshots
+	cfg := s.renderConfig(s.state)
+	snapState := s.state
 	snapState.Auth = model.AuthConfig{}
 	snapState.Snapshots = nil
 	stateBytes, _ := json.Marshal(snapState)
@@ -1873,18 +1878,14 @@ func (s *Server) handleCreateSnapshot(w http.ResponseWriter, r *http.Request) {
 		ConfigDAE: cfg,
 		StateJSON: string(stateBytes),
 	}
-	nextSnaps := append([]model.Snapshot{snap}, s.state.Snapshots...)
-	if len(nextSnaps) > 20 {
-		nextSnaps = nextSnaps[:20]
-	}
-	s.state.Snapshots = nextSnaps
+	s.state.Snapshots = prependSnapshot(snap, previous)
 	if err := s.persistStateUnlocked(); err != nil {
-		s.state = previous
+		s.state.Snapshots = previous
 		s.mu.Unlock()
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存快照失败: " + err.Error()})
 		return
 	}
-	snaps := clientState(s.state).Snapshots
+	snaps := snapshotList(s.state.Snapshots)
 	revision := s.state.Revision
 	s.mu.Unlock()
 
@@ -1918,6 +1919,12 @@ func (s *Server) handleRestoreSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	full, err := targetSnap.Expand()
+	if err != nil {
+		diagnosticError(w, 500, "无法读取快照，当前配置未更改")
+		return
+	}
+	targetSnap = &full
 	var restored model.AppState
 	if targetSnap.StateJSON != "" && json.Unmarshal([]byte(targetSnap.StateJSON), &restored) == nil && restored.Version != "" {
 		restored.Auth = previous.Auth

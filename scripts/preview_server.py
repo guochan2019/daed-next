@@ -28,7 +28,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB_DIR = os.path.join(ROOT_DIR, "web")
-PANEL_VERSION = "v2.1.3"
+PANEL_VERSION = "v2.2.0"
 
 REGION_REGEX_MAP = {
     "HK": r"HK|Hong\s*Kong|香港|港",
@@ -1694,6 +1694,10 @@ class DaeStudioHandler(SimpleHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "state": st_copy, "configDae": render_config_dae(st_copy)})
             except Exception as exc:
                 self._send_json(200, {"ok": False, "error": str(exc)})
+            return
+
+        if path in ("/api/v1/routing/trace", "/api/v1/dns/query"):
+            self._send_json(501, {"ok": False, "error": "Python 预览不执行诊断，请使用 Go 版面板"})
             return
 
         if path == "/api/v1/routing/parse-dsl":

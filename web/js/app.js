@@ -1,5 +1,8 @@
 import { icon } from "./icons.js";
 import { mountDnsRules } from "./dns-rules.js";
+import { openDnsQuery, openRouteLab } from "./diagnostics.js";
+import { renderAnalysis, sampleRuntime } from "./analysis.js";
+import { observeNodeHealth, isFreshProbe, openGroupInsights } from "./group-insights.js";
 import { dnsFallback, dnsFormError, nextUpstreamTag, removeUpstream } from "./dns.js";
 import { mountRuleSets } from "./rulesets.js";
 import { renderClients, refreshClients, rememberClientPolicies } from "./clients.js";
@@ -126,11 +129,14 @@ async function loadBootstrap() {
       const result = cached.get(node.id);
       if (result) measurements.set(node.id, { ...result, uri: node.uri });
     }
-    store.panelVersion = data.panelVersion || store.panelVersion || "v2.1.3";
+    observeNodeHealth(store.state, measurement);
+    store.panelVersion = data.panelVersion || store.panelVersion || "v2.2.0";
     store.updateRepo = data.updateRepo ?? store.state?.updateRepo ?? "";
     store.geoDataStatus = data.geoDataStatus || store.geoDataStatus;
     store.configDae = data.configDae || "";
     store.stats = data.stats || store.stats;
+    store.honkAvailable = Boolean(data.honkAvailable);
+    sampleRuntime(store.stats);
     store.doctor = data.doctor || null;
     store.logs = data.logs || [];
     saveBaseline(Boolean(data.pendingApply));
@@ -215,6 +221,7 @@ function startTelemetryLoop() {
         const coreChanged = store.stats?.coreInstalled !== data.stats.coreInstalled;
         const installFinished = Boolean(store.stats?.coreInstalling) && !data.stats.coreInstalling;
         store.stats = data.stats;
+        sampleRuntime(store.stats);
         chart.push(data.stats.uploadBps, data.stats.downloadBps);
         if ((coreChanged || installFinished) && !modalOpen && !store.dirty) {
           await loadBootstrap();
@@ -606,6 +613,9 @@ function renderPage() {
     case "clients":
       renderClients(root, checkDirtyState);
       break;
+    case "analysis":
+      renderAnalysis(root,{openModal,closeModal});
+      break;
     case "proxies":
       renderProxiesAndSubs(root);
       break;
@@ -864,7 +874,7 @@ function renderOverview(root) {
         const candidates = selected && !matched.includes(selected) ? [selected, ...matched] : matched;
         const isAuto = grp.policy !== "fixed";
         const bestAuto = [...candidates]
-          .filter((n) => measurement(n)?.alive)
+          .filter((n) => isFreshProbe(measurement(n)))
           .sort((a, b) => measurement(a).latencyMs - measurement(b).latencyMs)[0];
         const grpTraffic = computeGroupTraffic(gIdx, candidates, selected, isAuto, enabledNodes);
         groupNodes.set(gIdx, { candidates, selected });
@@ -898,9 +908,11 @@ function renderOverview(root) {
                 <button class="btn btn-sm" data-grp-auto="${gIdx}" ${isAuto || !matched.length ? "disabled" : ""}>自动选择</button>
               </div>
             </div>
-            <div class="outbound-current">${isAuto
+            <div class="outbound-current"><span>${isAuto
               ? (bestAuto ? "测速参考 · " + escapeHTML(bestAuto.name) : "由 dae 根据策略选择出口")
-              : (selected ? "固定出口 · " + escapeHTML(selected.name) : "固定节点不可用，请选择新节点")}</div>
+              : (selected ? "固定出口 · " + escapeHTML(selected.name) : "固定节点不可用，请选择新节点")}</span>
+              <button class="btn btn-sm btn-subtle" data-insights="${gIdx}">${icon("speed")}健康优选</button>
+            </div>
             ${
               candidates.length === 0
                 ? `<div class="empty-box">该策略组暂无匹配节点，请前往「节点与订阅」添加节点或在「策略组管理」调整筛选规则。</div>`
@@ -969,6 +981,27 @@ function renderOverview(root) {
     }
   });
 
+  function pinCandidate(index, id, fromInsights = false) {
+    const node = groupNodes.get(index)?.candidates.find(n => n.id === id);
+    if (st !== store.state || !node || (fromInsights && !isFreshProbe(measurement(node)))) {
+      toast("节点或测速结果已变化，请重新检查候选。", "info");
+      return;
+    }
+    return switchGroup(index, node.name, group => {
+      clearPin(group);
+      group.policy = "fixed";
+      group.pinnedNodeId = node.id;
+      group.pinnedNodeTag = node.tag;
+    });
+  }
+  root.querySelectorAll("[data-insights]").forEach(btn => {
+    const index = Number(btn.dataset.insights);
+    btn.onclick = () => openGroupInsights({
+      state:st, groupIndex:index, openModal, closeModal,
+      onSelect:id => pinCandidate(index, id, true), onProbe:probeNodes
+    });
+  });
+
   root.querySelectorAll("[data-grp-auto]").forEach((btn) => {
     btn.addEventListener("click", () => switchGroup(Number(btn.dataset.grpAuto), "自动选择", (group) => {
       group.policy = "min_moving_avg";
@@ -1034,14 +1067,7 @@ function renderOverview(root) {
     grid.addEventListener("click", event => {
       const card = event.target.closest("[data-pick-id]");
       if (!card || card.getAttribute("aria-pressed") === "true") return;
-      const node = candidates.find(n => n.id === card.dataset.pickId);
-      if (!node) return;
-      switchGroup(index, node.name, group => {
-        clearPin(group);
-        group.policy = "fixed";
-        group.pinnedNodeId = node.id;
-        group.pinnedNodeTag = node.tag;
-      });
+      pinCandidate(index, card.dataset.pickId);
     });
     search?.addEventListener("input", refresh);
     refreshGrid.set(grid, refresh);
@@ -1152,7 +1178,8 @@ async function probeNodes(nodeIds = []) {
   store.probing = true;
   renderPage();
   try {
-    const targets = store.state.nodes.filter(n => !nodeIds.length || nodeIds.includes(n.id));
+    const wanted = new Set(nodeIds);
+    const targets = store.state.nodes.filter(n => !wanted.size || wanted.has(n.id));
     const uris = new Map(targets.map(n => [n.id,n.uri]));
     const res = await apiFetch("/api/v1/nodes/probe", {
       method: "POST", timeoutMs: 5000 + Math.ceil(targets.length / 4) * 10000,
@@ -1160,6 +1187,7 @@ async function probeNodes(nodeIds = []) {
     });
     if (!Array.isArray(res.results)) throw new Error(res.error || "未返回测速结果");
     for (const r of res.results) measurements.set(r.id, {...r, uri: uris.get(r.id)});
+    observeNodeHealth(store.state, measurement);
     toast(`测速完成：${res.results.filter(r => r.alive).length} / ${res.results.length} 个节点响应正常`, "success");
   } catch (err) {
     toast("测速失败: " + err.message, "error");
@@ -2259,6 +2287,7 @@ function renderRules(root) {
           <button class="seg-tab ${rt.mode === "dsl" ? "active" : ""}" id="rt-dsl">DSL 源码</button>
         </div>
         <button class="btn btn-sm" id="rt-btn-geodata" title="更新 geoip.dat / geosite.dat 分流数据库">Geo 数据库</button>
+        <button class="btn btn-sm" id="rt-trace">${icon("route")}分流模拟</button>
         ${rt.mode !== "dsl" ? `<button class="btn btn-sm btn-primary" id="rt-add">${icon("plus")}新增规则</button>` : ""}
       </div>
     </div>
@@ -2374,6 +2403,7 @@ function renderRules(root) {
       rt.fallback = res.fallback || rt.fallback;
     }, () => renderRules(root));
 
+  root.querySelector("#rt-trace").onclick = () => openRouteLab({openModal, closeModal});
   root.querySelector("#rt-add")?.addEventListener("click", () => openRuleModal(null, -1));
   root.querySelector("#rt-btn-geodata")?.addEventListener("click", () => {
     store.systemSubTab = "logs";
@@ -2689,6 +2719,7 @@ function renderSysNetDNS(container) {
       <div class="panel panel-pad dns-panel">
         <div class="dns-heading">
           <span class="panel-title">DNS 上游与分流</span>
+          <button class="btn btn-sm" id="dns-query">${icon("traffic")}DNS 查询</button>
           <div class="seg-tabs">
             <button class="seg-tab ${dns.mode !== "dsl" ? "active" : ""}" id="dns-m-vis">表单模式</button>
             <button class="seg-tab ${dns.mode === "dsl" ? "active" : ""}" id="dns-m-dsl">DSL 源码</button>
@@ -2828,6 +2859,7 @@ function renderSysNetDNS(container) {
     }
   });
 
+  container.querySelector("#dns-query").onclick = () => openDnsQuery({openModal, closeModal});
   bindDslEditor(container.querySelector("#dns-raw-txt"), container.querySelectorAll("#dns-m-vis, #dns-parse-back"),
     dns, "/api/v1/dns/parse-dsl", res => {
       if (!res.dns?.upstreams?.length) throw new Error("未识别到 DNS 上游，请检查 upstream 配置");
@@ -3701,9 +3733,9 @@ function renderSysLogs(container) {
           <div>
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="panel-title">DaeStudio 面板更新</span>
-              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.1.3")}</span>
+              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.2.0")}</span>
             </div>
-            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.1.3")} · 支持在线检测与 SHA-256 校验升级</div>
+            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.2.0")} · 支持在线检测与 SHA-256 校验升级</div>
           </div>
           <div class="toolbar">
             <a id="panel-release-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">发行说明</a>

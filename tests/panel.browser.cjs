@@ -23,9 +23,9 @@ let browser;
 before(async () => { browser = await chromium.launch({ channel: "chrome" }); });
 after(async () => browser?.close());
 
-async function panel(t, overrides = {}) {
+async function panel(t, overrides = {}, extra = {}) {
   const page = await browser.newPage({ serviceWorkers: "block" });
-  const bootstrap = { state: { ...state, ...overrides }, stats: { mockMode: true } };
+  const bootstrap = { state: { ...state, ...overrides }, stats: { mockMode: true }, ...extra };
   t.after(() => page.close());
   page.setDefaultTimeout(5000);
   const errors = [];
@@ -525,4 +525,107 @@ test("narrow screens keep rule fields, delete actions, and snapshots within reac
   await page.click('[data-sys-tab="configfile"]');
   await page.waitForSelector("[data-snap-rev]");
   assert.ok(await fits(".table-wrap, .snapshots-table"));
+});
+
+test("recent traffic can be replayed against saved and draft rules without applying either", async t => {
+  const page = await panel(t);
+  const saves = await recordSaves(page);
+  const traces = [];
+  await page.route(origin + "/api/v1/clients", route => route.fulfill({json:{
+    ok:true, clients:[{ip:"192.168.1.9",hostname:"Desktop",recentConns:[{
+      sourcePort:52103,target:"docs.example.test:443",targetIP:"192.0.2.2",network:"tcp4",outbound:"proxy"
+    }]}]
+  }}));
+  await page.route(origin + "/api/v1/routing/trace", route => {
+    traces.push(route.request().postDataJSON());
+    return route.fulfill({json:{ok:true,trace:{outbound:"direct",rows:[
+      {result:"matched",line:23,expression:"domain(suffix:example.test) -> direct",outbound:"direct"}
+    ]}}});
+  });
+  await page.click('[data-tab="analysis"]');
+  await page.click('[data-window="15"]');
+  await page.click("[data-replay]");
+  assert.equal(await page.inputValue('[name="sourcePort"]'),"52103");
+  assert.equal(await page.inputValue('[name="destination"]'),"192.0.2.2");
+  await page.click('[form="route-eval"]');
+  await page.waitForSelector(".trace-row");
+  assert.equal(traces[0].input.domain,"docs.example.test");
+  assert.equal(traces[0].revision,state.revision);
+  assert.equal(traces[0].state,undefined);
+  await page.fill('[name="domain"]',"other.test");
+  assert.equal(await page.locator(".trace-row").count(),0);
+  await page.click("#modal-close");
+  await page.click('[data-tab="rules"]');
+  await page.click("#rt-dsl");
+  await page.fill("#rt-dsl-area","fallback: block");
+  await page.click("#rt-trace");
+  await page.fill('[name="domain"]',"draft.test");
+  await page.click('[form="route-eval"]');
+  await page.waitForSelector(".trace-row");
+  assert.equal(traces[1].state.routing.rawDsl,"fallback: block");
+  assert.equal(traces[1].state.auth,undefined);
+  assert.equal(saves.length,0);
+});
+
+test("health advice is opt-in and a measured healthy pick uses the existing pinned selection", async t=>{
+  const page=await panel(t);
+  const saves=await recordSaves(page);
+  await page.route(origin + "/api/v1/nodes/probe", route=>route.fulfill({json:{
+    results:[{id:"n",alive:true,status:"ok",latencyMs:24,method:"http",checkedAt:new Date().toISOString()}]
+  }}));
+  await page.click("[data-insights]");
+  assert.equal(await page.locator("[data-rank-pick]").count(),0);
+  await page.click("#rank-probe");
+  await page.waitForSelector("[data-rank-pick]");
+  assert.equal(saves.length,0);
+  await page.click("[data-rank-pick]");
+  await page.waitForSelector('[data-pick-id="n"][aria-pressed="true"]');
+  assert.equal(saves[0].groups[0].pinnedNodeId,"n");
+});
+
+test("DNS tools remain offline in preview",async t=>{
+  const page=await panel(t);
+  await page.click('[data-tab="system"]');
+  await page.click("#dns-query");
+  assert.equal(await page.locator('[form="dns-lookup"]').isDisabled(),true);
+});
+
+test("diagnostic DNS records lead to a populated trace and can be cleared", async t => {
+  const page = await panel(t, {}, {stats:{mockMode:false, running:true}});
+  await page.route(origin + "/api/v1/dns/query", route => {
+    const request = route.request().postDataJSON();
+    return route.fulfill({json:{...request,ok:true,answers:["2001:db8::2"],elapsedMs:15}});
+  });
+  await page.click('[data-tab="system"]');
+  await page.click("#dns-query");
+  await page.fill('[name="domain"]',"docs.example.test");
+  await page.selectOption('[name="type"]',"AAAA");
+  await page.click('[form="dns-lookup"]');
+  await page.click("[data-dns-to-trace]");
+  assert.equal(await page.inputValue('[name="domain"]'), "docs.example.test");
+  assert.equal(await page.inputValue('[name="destination"]'), "2001:db8::2");
+  await page.click("#modal-close");
+  await page.click("#dns-query");
+  await page.click("#dns-history-clear");
+  assert.equal(await page.locator("#dns-results .trace-row").count(),0);
+});
+
+test("optional Honk summary is fetched on demand with missing data distinct from zero", async t => {
+  const page = await panel(t, {}, {honkAvailable:true});
+  let reads = 0;
+  await page.route(origin + "/api/v1/clients", route => route.fulfill({json:{ok:true,clients:[]}}));
+  await page.route(origin + "/api/v1/honk/summary", route => {
+    reads++;
+    return route.fulfill({json:{ok:true,summary:{version:"dev",runtime:{
+      lifecycle:{state:"running"},process:{cpu_percent:null},traffic:{connections:{total:0},rates:{}}
+    },groups:[{name:"<test>",policy:{kind:"score"},member_count:6}],missing:["内存"]}}});
+  });
+  await page.click('[data-tab="analysis"]');
+  assert.equal(reads,0);
+  await page.click("#honk-status button");
+  await page.waitForSelector("#honk-status summary");
+  assert.equal(reads,1);
+  assert.match(await page.innerText("#honk-status"),/CPU\s*—/);
+  await page.click("#honk-status summary");
+  assert.match(await page.innerText("#honk-status"),/<test>/);
 });

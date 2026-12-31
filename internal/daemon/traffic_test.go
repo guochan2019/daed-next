@@ -81,3 +81,93 @@ func TestTrafficDropsRemovedHostCache(t *testing.T) {
 		t.Fatal("removed hosts retained")
 	}
 }
+
+func BenchmarkIdleEndpointTraffic(b *testing.B) {
+	targets := make([]EndpointTarget, 1000)
+	for i := range targets {
+		targets[i] = EndpointTarget{Host: netip.AddrFrom4([4]byte{192, 0, byte(i / 256), byte(i)}).String(), Port: 443}
+	}
+	tracker := newNodeTrafficTracker()
+	tracker.SyncTargets(targets)
+	other := "ipv4 2 tcp 6 50 ESTABLISHED src=10.0.0.2 dst=1.1.1.1 sport=5001 dport=443 packets=2 bytes=100 src=1.1.1.1 dst=10.0.0.2 sport=443 dport=5001 packets=4 bytes=200\n"
+	conntrack := strings.Repeat(other, 1000)
+	b.Run("Resync", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			tracker.SyncTargets(targets)
+		}
+	})
+	b.Run("Poll", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			byIP, ports, tracked := tracker.buildLookupLocked()
+			tracker.sampleFromReaderLocked(strings.NewReader(conntrack), time.Now(), byIP, ports, tracked)
+		}
+	})
+}
+
+func TestMockTargetsStayLocal(t *testing.T) {
+	tk := newNodeTrafficTracker()
+	tk.syncTargets([]EndpointTarget{{Host: "A.example.test", Port: 443}, {Host: "a.example.test", Port: 443}, {Host: "z.example.test", Port: 80}}, false)
+	if len(tk.targets) != 2 || len(tk.hostCache) != 0 || tk.resolving {
+		t.Fatal("mock must deduplicate targets without launching DNS work")
+	}
+	if got := tk.Sample(true, true, 1)["a.example.test:443"]; got.TotalDownload == 0 {
+		t.Fatal("missing preview traffic")
+	}
+}
+
+func TestTrafficLookupInvalidationAndRetention(t *testing.T) {
+	tk := newNodeTrafficTracker()
+	const host = "node.example.test"
+	targets := []EndpointTarget{{Host: host, Port: 443}}
+	// Simulate an in-flight resolver to avoid any network operations.
+	tk.resolving = true
+	tk.SyncTargets(targets)
+	now := time.Now()
+	ip := netip.MustParseAddr("192.0.2.10")
+	key := addrPortKey{ip, 443}
+	tk.updateHost(host, []netip.Addr{ip}, now)
+	old, ports, tracked := tk.buildLookupLocked()
+	if len(old[key]) != 1 {
+		t.Fatal("DNS result not indexed")
+	}
+	tk.sampleFromReaderLocked(strings.NewReader(""), now, old, ports, tracked)
+	if len(tk.totals) > 0 || len(tk.lastSnapshot) > 0 {
+		t.Fatal("idle endpoints allocated counters")
+	}
+	tk.updateHost(host, nil, now.Add(time.Minute))
+	still, _, _ := tk.buildLookupLocked()
+	if len(still[key]) != 1 {
+		t.Fatal("a lookup failure evicted a recent address")
+	}
+	tk.updateHost(host, nil, now.Add(16*time.Minute))
+	fresh, _, _ := tk.buildLookupLocked()
+	if len(fresh[key]) != 0 || len(old[key]) != 1 {
+		t.Fatal("stale DNS entry retained or published view mutated")
+	}
+	tk.SyncTargets(nil)
+	tk.updateHost(host, []netip.Addr{ip}, now)
+	if len(tk.hostCache) != 0 || len(tk.seededAddrPorts) != 0 || len(tk.targets) != 0 {
+		t.Fatal("removed target survived late DNS reply")
+	}
+}
+
+func TestTrafficPartialScanAndDuplicates(t *testing.T) {
+	tk := newNodeTrafficTracker()
+	ip := netip.MustParseAddr("192.0.2.1")
+	tk.SyncTargets([]EndpointTarget{{Host: ip.String(), Port: 443}})
+	index, _, targets := tk.buildLookupLocked()
+	flow := scannedFlow{key: flowKey{origSrc: netip.MustParseAddr("10.0.0.1"), origDst: ip, origDport: 443, origSport: 4000}, bytes: flowBytes{tx: 5}, active: true}
+	now := time.Now()
+	first := tk.applyScannedFlowsLocked([]scannedFlow{flow, flow}, false, now, index, targets)
+	if first[targets[0].Key].ActiveConns != 1 {
+		t.Fatal("duplicate lines counted twice")
+	}
+	tk.applyScannedFlowsLocked(nil, true, now.Add(time.Second), index, targets)
+	flow.bytes.tx = 20
+	next := tk.applyScannedFlowsLocked([]scannedFlow{flow, flow}, false, now.Add(2*time.Second), index, targets)
+	if next[targets[0].Key].TotalUpload != 15 {
+		t.Fatal("partial scan lost baseline or counted duplicates")
+	}
+}

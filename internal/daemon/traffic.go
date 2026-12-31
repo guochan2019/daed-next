@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"bufio"
+	"bytes"
+	"cmp"
 	"context"
 	"io"
 	"math"
@@ -9,7 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,10 +76,12 @@ type nodeTrafficTracker struct {
 	mu              sync.Mutex
 	acctOnce        sync.Once
 	targets         []EndpointTarget
-	targetSig       string
+	sampleMu        sync.Mutex
+	lookup          map[addrPortKey][]string
+	ports           map[uint16]struct{}
 	hostCache       map[string]*domainCacheEntry
 	resolving       bool
-	seededAddrPorts map[addrPortKey]bool
+	seededAddrPorts map[addrPortKey][]string
 	prevFlows       map[flowKey]flowBytes
 	totals          map[string]endpointTotals
 	lastSample      time.Time
@@ -86,11 +90,10 @@ type nodeTrafficTracker struct {
 
 func newNodeTrafficTracker() *nodeTrafficTracker {
 	return &nodeTrafficTracker{
-		hostCache:       map[string]*domainCacheEntry{},
-		seededAddrPorts: map[addrPortKey]bool{},
-		prevFlows:       map[flowKey]flowBytes{},
-		totals:          map[string]endpointTotals{},
-		lastSnapshot:    map[string]EndpointTraffic{},
+		hostCache:    map[string]*domainCacheEntry{},
+		prevFlows:    map[flowKey]flowBytes{},
+		totals:       map[string]endpointTotals{},
+		lastSnapshot: map[string]EndpointTraffic{},
 	}
 }
 
@@ -108,82 +111,89 @@ func (t *nodeTrafficTracker) ensureConntrackAcct() {
 }
 
 func (t *nodeTrafficTracker) SyncTargets(raw []EndpointTarget) {
-	seen := make(map[string]EndpointTarget, len(raw))
-	var keys []string
+	t.syncTargets(raw, true)
+}
+
+// Normalised targets are immutable once published. Sorting the slice directly
+// avoids a second map plus a joined copy of every endpoint name.
+func (t *nodeTrafficTracker) syncTargets(raw []EndpointTarget, resolve bool) {
+	targets := make([]EndpointTarget, 0, len(raw))
 	for _, item := range raw {
-		cleanHost := strings.ToLower(strings.Trim(strings.TrimSpace(item.Host), "[]"))
-		if cleanHost == "" || item.Port == 0 {
+		host := strings.ToLower(strings.Trim(strings.TrimSpace(item.Host), "[]"))
+		if host == "" || item.Port == 0 {
 			continue
 		}
-		key := cleanHost + ":" + strconv.Itoa(int(item.Port))
-		if _, exists := seen[key]; !exists {
-			seen[key] = EndpointTarget{Key: key, Host: cleanHost, Port: item.Port}
-			keys = append(keys, key)
-		}
+		key := host + ":" + strconv.Itoa(int(item.Port))
+		targets = append(targets, EndpointTarget{Key: key, Host: host, Port: item.Port})
 	}
-	sort.Strings(keys)
-	sig := strings.Join(keys, "|")
-
-	var unresolvedDomains []string
-	now := time.Now()
-
+	slices.SortFunc(targets, func(a, b EndpointTarget) int { return cmp.Compare(a.Key, b.Key) })
+	targets = slices.CompactFunc(targets, func(a, b EndpointTarget) bool { return a.Key == b.Key })
 	t.mu.Lock()
-	if sig != t.targetSig {
-		t.targetSig = sig
-		t.targets = make([]EndpointTarget, 0, len(keys))
-		validKeys := make(map[string]bool, len(keys))
-		for _, k := range keys {
-			t.targets = append(t.targets, seen[k])
-			validKeys[k] = true
+	changed := !slices.Equal(t.targets, targets)
+	if changed {
+		if len(targets) < cap(targets)/2 {
+			targets = slices.Clone(targets)
 		}
-		for existingKey := range t.totals {
-			if !validKeys[existingKey] {
-				delete(t.totals, existingKey)
+		t.targets = targets
+		t.lookup, t.ports = nil, nil
+		t.lastSnapshot = nil
+		totals := make(map[string]endpointTotals)
+		for _, target := range targets {
+			if prior, ok := t.totals[target.Key]; ok {
+				totals[target.Key] = prior
 			}
 		}
-	}
-
-	domainSeen := map[string]bool{}
-	needInitialWait := false
-	for _, target := range t.targets {
-		if _, err := netip.ParseAddr(target.Host); err == nil {
-			continue
-		}
-		if domainSeen[target.Host] {
-			continue
-		}
-		domainSeen[target.Host] = true
-		entry := t.hostCache[target.Host]
-		if entry == nil {
-			unresolvedDomains = append(unresolvedDomains, target.Host)
-			needInitialWait = true
-		} else if now.Sub(entry.updatedAt) >= 60*time.Second {
-			unresolvedDomains = append(unresolvedDomains, target.Host)
+		t.totals = totals
+		if len(targets) == 0 {
+			t.prevFlows, t.seededAddrPorts = nil, nil
 		}
 	}
-
-	for host := range t.hostCache {
-		if !domainSeen[host] {
-			delete(t.hostCache, host)
-		}
-	}
-	shouldLaunch := len(unresolvedDomains) > 0 && !t.resolving
-	if shouldLaunch {
-		t.resolving = true
-	}
-	t.mu.Unlock()
-
-	if !shouldLaunch {
+	// Mock traffic is generated locally. In particular, previewing a
+	// subscription must not trigger a background DNS lookup per domain.
+	if !resolve || len(t.targets) == 0 {
+		t.hostCache = make(map[string]*domainCacheEntry)
+		t.mu.Unlock()
 		return
 	}
-
+	if changed || len(t.hostCache) == 0 {
+		domains := make(map[string]*domainCacheEntry)
+		for _, target := range t.targets {
+			host := target.Host
+			if _, ok := domains[host]; ok {
+				continue
+			}
+			if _, err := netip.ParseAddr(host); err == nil {
+				continue
+			}
+			entry := t.hostCache[host]
+			if entry == nil {
+				entry = &domainCacheEntry{}
+			}
+			domains[host] = entry
+		}
+		t.hostCache = domains
+	}
+	if t.resolving || len(t.hostCache) == 0 {
+		t.mu.Unlock()
+		return
+	}
+	var pending []string
+	initial := false
+	now := time.Now()
+	for host, entry := range t.hostCache {
+		if now.Sub(entry.updatedAt) >= time.Minute {
+			pending = append(pending, host)
+			initial = initial || entry.updatedAt.IsZero()
+		}
+	}
+	t.resolving = len(pending) > 0
+	t.mu.Unlock()
+	if len(pending) == 0 {
+		return
+	}
 	done := make(chan struct{})
-	go func(domains []string) {
-		defer close(done)
-		t.resolveDomains(domains)
-	}(unresolvedDomains)
-
-	if needInitialWait {
+	go func() { defer close(done); t.resolveDomains(pending) }()
+	if initial {
 		select {
 		case <-done:
 		case <-time.After(300 * time.Millisecond):
@@ -192,67 +202,69 @@ func (t *nodeTrafficTracker) SyncTargets(raw []EndpointTarget) {
 }
 
 func (t *nodeTrafficTracker) resolveDomains(domains []string) {
-	defer func() {
+	// Feed a bounded number of workers. Publish results incrementally so
+	// large subscriptions don't hold all answers twice until the last one.
+	for len(domains) > 0 {
+		jobs := make(chan string)
+		var workers sync.WaitGroup
+		for range min(6, len(domains)) {
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				for host := range jobs {
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+					cancel()
+					if err != nil {
+						ips = nil
+					}
+					t.updateHost(host, ips, time.Now())
+				}
+			}()
+		}
+		for _, host := range domains {
+			jobs <- host
+		}
+		close(jobs)
+		workers.Wait()
 		t.mu.Lock()
-		t.resolving = false
-		t.mu.Unlock()
-	}()
-
-	type lookupOut struct {
-		host  string
-		addrs []netip.Addr
-	}
-	results := make(chan lookupOut, len(domains))
-	sem := make(chan struct{}, 6)
-	var wg sync.WaitGroup
-
-	for _, host := range domains {
-		sem <- struct{}{}
-		wg.Add(1)
-		go func(h string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", h)
-			if err == nil && len(ips) > 0 {
-				results <- lookupOut{host: h, addrs: ips}
-			} else {
-				results <- lookupOut{host: h}
+		// A concurrent subscription update may have added unqueried hosts.
+		domains = domains[:0]
+		for host, entry := range t.hostCache {
+			if entry.updatedAt.IsZero() {
+				domains = append(domains, host)
 			}
-		}(host)
+		}
+		t.resolving = len(domains) > 0
+		t.mu.Unlock()
 	}
-	wg.Wait()
-	close(results)
+}
 
-	now := time.Now()
-	const retention = 15 * time.Minute
-
+func (t *nodeTrafficTracker) updateHost(host string, ips []netip.Addr, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	activeHosts := map[string]bool{}
-	for _, target := range t.targets {
-		activeHosts[target.Host] = true
+	entry := t.hostCache[host]
+	if entry == nil {
+		return
 	}
-	for res := range results {
-		if !activeHosts[res.host] {
+	entry.updatedAt = now
+	for _, ip := range ips {
+		if !ip.IsValid() {
 			continue
 		}
-		entry := t.hostCache[res.host]
-		if entry == nil {
-			entry = &domainCacheEntry{ips: map[netip.Addr]time.Time{}}
-			t.hostCache[res.host] = entry
+		if entry.ips == nil {
+			entry.ips = make(map[netip.Addr]time.Time)
 		}
-		entry.updatedAt = now
-		for _, ip := range res.addrs {
-			if ip.IsValid() {
-				entry.ips[ip.Unmap()] = now
-			}
+		ip = ip.Unmap()
+		if _, ok := entry.ips[ip]; !ok {
+			t.lookup, t.ports = nil, nil
 		}
-		for ip, lastSeen := range entry.ips {
-			if now.Sub(lastSeen) > retention {
-				delete(entry.ips, ip)
-			}
+		entry.ips[ip] = now
+	}
+	for ip, last := range entry.ips {
+		if now.Sub(last) > 15*time.Minute {
+			delete(entry.ips, ip)
+			t.lookup, t.ports = nil, nil
 		}
 	}
 }
@@ -269,10 +281,13 @@ func cloneTrafficMap(src map[string]EndpointTraffic) map[string]EndpointTraffic 
 }
 
 func (t *nodeTrafficTracker) buildLookupLocked() (map[addrPortKey][]string, map[uint16]struct{}, []EndpointTarget) {
-	ipPortMap := make(map[addrPortKey][]string, len(t.targets)*2)
-	ports := make(map[uint16]struct{}, len(t.targets))
-	targetsCopy := make([]EndpointTarget, len(t.targets))
-	copy(targetsCopy, t.targets)
+	// The caller may hold a prior view during a scan. Never mutate a
+	// published index. Target or DNS changes drop it and build a new one.
+	if t.lookup != nil {
+		return t.lookup, t.ports, t.targets
+	}
+	ipPortMap := make(map[addrPortKey][]string, len(t.targets))
+	ports := make(map[uint16]struct{})
 
 	addMapping := func(ip netip.Addr, port uint16, epKey string) {
 		ap := addrPortKey{addr: ip.Unmap(), port: port}
@@ -297,7 +312,8 @@ func (t *nodeTrafficTracker) buildLookupLocked() (map[addrPortKey][]string, map[
 			}
 		}
 	}
-	return ipPortMap, ports, targetsCopy
+	t.lookup, t.ports = ipPortMap, ports
+	return ipPortMap, ports, t.targets
 }
 
 func (t *nodeTrafficTracker) Sample(running, mockMode bool, tickSeq uint64) map[string]EndpointTraffic {
@@ -337,6 +353,8 @@ func (t *nodeTrafficTracker) Sample(running, mockMode bool, tickSeq uint64) map[
 		return map[string]EndpointTraffic{}
 	}
 
+	t.sampleMu.Lock()
+	defer t.sampleMu.Unlock()
 	t.ensureConntrackAcct()
 
 	now := time.Now()
@@ -347,11 +365,12 @@ func (t *nodeTrafficTracker) Sample(running, mockMode bool, tickSeq uint64) map[
 		return cached
 	}
 	ipPortMap, trackedPorts, targetsCopy := t.buildLookupLocked()
-	t.mu.Unlock()
-
 	if len(targetsCopy) == 0 || len(trackedPorts) == 0 {
+		t.prevFlows, t.seededAddrPorts, t.lastSnapshot = nil, nil, nil
+		t.mu.Unlock()
 		return map[string]EndpointTraffic{}
 	}
+	t.mu.Unlock()
 
 	f, err := os.Open("/proc/net/nf_conntrack")
 	if err != nil {
@@ -362,11 +381,13 @@ func (t *nodeTrafficTracker) Sample(running, mockMode bool, tickSeq uint64) map[
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if !t.lastSample.IsZero() && now.Sub(t.lastSample) < 800*time.Millisecond {
+	if !slices.Equal(t.targets, targetsCopy) {
 		return cloneTrafficMap(t.lastSnapshot)
 	}
 	return t.applyScannedFlowsLocked(parsed, truncated, now, ipPortMap, targetsCopy)
 }
+
+const maxTrackedFlows = 65536
 
 type scannedFlow struct {
 	key    flowKey
@@ -380,31 +401,25 @@ func scanConntrackFlows(
 	ipPortMap map[addrPortKey][]string,
 ) ([]scannedFlow, bool) {
 	var out []scannedFlow
-	seen := make(map[flowKey]struct{}, 64)
 	scanner := bufio.NewScanner(r)
-	buf := make([]byte, 0, 64*1024)
+	buf := make([]byte, 0, 4096)
 	scanner.Buffer(buf, 256*1024)
 
 	linesRead := 0
 	truncated := false
 	for scanner.Scan() {
 		linesRead++
-		if linesRead > 65536 {
+		if linesRead > maxTrackedFlows {
 			truncated = true
 			break
 		}
-		line := scanner.Text()
-		fk, curBytes, active, ok := parseConntrackProxyFlow(line, trackedPorts, ipPortMap)
+		fk, curBytes, active, ok := parseConntrackProxyFlowBytes(scanner.Bytes(), trackedPorts, ipPortMap)
 		if !ok {
 			continue
 		}
-		if _, dup := seen[fk]; dup {
-			continue
-		}
-		seen[fk] = struct{}{}
 		out = append(out, scannedFlow{key: fk, bytes: curBytes, active: active})
 	}
-	return out, truncated
+	return out, truncated || scanner.Err() != nil
 }
 
 func (t *nodeTrafficTracker) sampleFromReaderLocked(
@@ -430,19 +445,16 @@ func (t *nodeTrafficTracker) applyScannedFlowsLocked(
 		dt = now.Sub(t.lastSample).Seconds()
 	}
 
-	nextFlows := make(map[flowKey]flowBytes, len(t.prevFlows)+16)
-	if truncated {
-		for fk, fb := range t.prevFlows {
-			nextFlows[fk] = fb
-		}
-	}
-	deltaTxByEP := make(map[string]uint64, len(targets))
-	deltaRxByEP := make(map[string]uint64, len(targets))
-	connsByEP := make(map[string]int, len(targets))
-	newlySeeded := make(map[addrPortKey]bool)
+	nextFlows := make(map[flowKey]flowBytes, len(parsed))
+	deltaTxByEP := make(map[string]uint64)
+	deltaRxByEP := make(map[string]uint64)
+	connsByEP := make(map[string]int)
 
 	for _, item := range parsed {
 		fk := item.key
+		if _, duplicate := nextFlows[fk]; duplicate {
+			continue
+		}
 		curBytes := item.bytes
 		ap := addrPortKey{addr: fk.origDst, port: fk.origDport}
 		endpoints := ipPortMap[ap]
@@ -458,8 +470,7 @@ func (t *nodeTrafficTracker) applyScannedFlowsLocked(
 			}
 		}
 
-		if !t.seededAddrPorts[ap] {
-			newlySeeded[ap] = true
+		if len(t.seededAddrPorts[ap]) == 0 {
 			continue
 		}
 
@@ -489,28 +500,32 @@ func (t *nodeTrafficTracker) applyScannedFlowsLocked(
 		}
 	}
 
-	for ap := range t.seededAddrPorts {
-		if _, ok := ipPortMap[ap]; !ok {
-			delete(t.seededAddrPorts, ap)
+	// Previous samples may fill in missing counters on a partial read.
+	// Never accumulate every historical flow across repeated truncations.
+	if truncated {
+		for fk, fb := range t.prevFlows {
+			if len(nextFlows) >= maxTrackedFlows {
+				break
+			}
+			if _, present := nextFlows[fk]; !present && len(ipPortMap[addrPortKey{fk.origDst, fk.origDport}]) > 0 {
+				nextFlows[fk] = fb
+			}
 		}
 	}
-	for ap := range ipPortMap {
-		t.seededAddrPorts[ap] = true
-	}
-	for ap := range newlySeeded {
-		t.seededAddrPorts[ap] = true
-	}
+	t.seededAddrPorts = ipPortMap
 	t.prevFlows = nextFlows
 	t.lastSample = now
 
-	snapshot := make(map[string]EndpointTraffic, len(targets))
+	snapshot := make(map[string]EndpointTraffic)
 	for _, target := range targets {
 		dTx := deltaTxByEP[target.Key]
 		dRx := deltaRxByEP[target.Key]
 		tot := t.totals[target.Key]
 		tot.tx += dTx
 		tot.rx += dRx
-		t.totals[target.Key] = tot
+		if dTx != 0 || dRx != 0 {
+			t.totals[target.Key] = tot
+		}
 
 		var upBps, downBps int64
 		if dt > 0.05 {
@@ -591,12 +606,29 @@ func parseConntrackProxyFlow(
 	trackedPorts map[uint16]struct{},
 	ipPortMap map[addrPortKey][]string,
 ) (flowKey, flowBytes, bool, bool) {
+	return parseConntrackProxyFlowBytes([]byte(line), trackedPorts, ipPortMap)
+}
+
+func streamKV(line []byte, prefix string) ([]byte, []byte, bool) {
+	_, tail, ok := bytes.Cut(line, []byte(prefix))
+	if !ok {
+		return nil, nil, false
+	}
+	value, rest, _ := bytes.Cut(tail, []byte(" "))
+	return value, rest, true
+}
+
+func parseConntrackProxyFlowBytes(
+	line []byte,
+	trackedPorts map[uint16]struct{},
+	ipPortMap map[addrPortKey][]string,
+) (flowKey, flowBytes, bool, bool) {
 	// Fast path 1: check first dport= before parsing IPs or splitting tokens
-	dportStr, afterOrigDport, ok := extractKVValue(line, "dport=")
+	dportStr, afterOrigDport, ok := streamKV(line, "dport=")
 	if !ok {
 		return flowKey{}, flowBytes{}, false, false
 	}
-	origDport, ok := parseUint16Fast(dportStr)
+	origDport, ok := parseUint16Fast(string(dportStr))
 	if !ok {
 		return flowKey{}, flowBytes{}, false, false
 	}
@@ -605,15 +637,15 @@ func parseConntrackProxyFlow(
 	}
 
 	// Fast path 2: check first dst= against tracked IP+Port map
-	origSrcStr, afterOrigSrc, ok := extractKVValue(line, "src=")
+	origSrcStr, afterOrigSrc, ok := streamKV(line, "src=")
 	if !ok {
 		return flowKey{}, flowBytes{}, false, false
 	}
-	origDstStr, afterOrigDst, ok := extractKVValue(afterOrigSrc, "dst=")
+	origDstStr, afterOrigDst, ok := streamKV(afterOrigSrc, "dst=")
 	if !ok {
 		return flowKey{}, flowBytes{}, false, false
 	}
-	origDst, err := netip.ParseAddr(origDstStr)
+	origDst, err := netip.ParseAddr(string(origDstStr))
 	if err != nil {
 		return flowKey{}, flowBytes{}, false, false
 	}
@@ -622,51 +654,51 @@ func parseConntrackProxyFlow(
 		return flowKey{}, flowBytes{}, false, false
 	}
 
-	origSrc, err := netip.ParseAddr(origSrcStr)
+	origSrc, err := netip.ParseAddr(string(origSrcStr))
 	if err != nil {
 		return flowKey{}, flowBytes{}, false, false
 	}
 	origSrc = origSrc.Unmap()
 
-	sportStr, _, ok := extractKVValue(afterOrigDst, "sport=")
+	sportStr, _, ok := streamKV(afterOrigDst, "sport=")
 	if !ok {
 		return flowKey{}, flowBytes{}, false, false
 	}
-	origSport, ok := parseUint16Fast(sportStr)
+	origSport, ok := parseUint16Fast(string(sportStr))
 	if !ok {
 		return flowKey{}, flowBytes{}, false, false
 	}
 
 	// Original direction bytes (Upload TX from router to proxy node)
-	txBytesStr, afterOrigBytes, ok := extractKVValue(afterOrigDport, "bytes=")
+	txBytesStr, afterOrigBytes, ok := streamKV(afterOrigDport, "bytes=")
 	if !ok {
 		return flowKey{}, flowBytes{}, false, false
 	}
-	txBytes, ok := parseUint64Fast(txBytesStr)
+	txBytes, ok := parseUint64Fast(string(txBytesStr))
 	if !ok {
 		return flowKey{}, flowBytes{}, false, false
 	}
 
 	// Reply direction bytes (Download RX from proxy node to router)
-	rxBytesStr, _, ok := extractKVValue(afterOrigBytes, "bytes=")
+	rxBytesStr, _, ok := streamKV(afterOrigBytes, "bytes=")
 	if !ok {
 		return flowKey{}, flowBytes{}, false, false
 	}
-	rxBytes, ok := parseUint64Fast(rxBytesStr)
+	rxBytes, ok := parseUint64Fast(string(rxBytesStr))
 	if !ok {
 		return flowKey{}, flowBytes{}, false, false
 	}
 
 	var proto uint8 = 6
-	isUDP := strings.Contains(line[:minInt(len(line), 36)], " udp ")
+	isUDP := bytes.Contains(line[:minInt(len(line), 36)], []byte(" udp "))
 	if isUDP {
 		proto = 17
 	}
 	active := false
 	if isUDP {
-		active = !strings.Contains(line, "[UNREPLIED]")
+		active = !bytes.Contains(line, []byte("[UNREPLIED]"))
 	} else {
-		active = strings.Contains(line, "ESTABLISHED")
+		active = bytes.Contains(line, []byte("ESTABLISHED"))
 	}
 
 	return flowKey{

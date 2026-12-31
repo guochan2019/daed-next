@@ -25,7 +25,7 @@ import (
 
 // PanelVersion and DefaultUpdateRepo can be overridden at link time via -ldflags "-X ...".
 var (
-	PanelVersion      = "v2.1.3"
+	PanelVersion      = "v2.2.0"
 	DefaultUpdateRepo = "skylink9119/DaeStudio"
 )
 

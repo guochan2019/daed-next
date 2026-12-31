@@ -30,7 +30,7 @@ docker load -i daestudio-docker-amd64.tar.gz
 docker run -d --name daestudio --restart unless-stopped \
   --privileged --network host --ulimit memlock=-1:-1 \
   -v /sys/fs/bpf:/sys/fs/bpf -v daestudio-config:/etc/dae \
-  daestudio:v2.1.3-amd64
+  daestudio:v2.2.0-amd64
 ```
 
 容器使用宿主网络并有权修改宿主机的网络规则。请先停止同机其他 dae 实例。面板默认监听宿主机 `127.0.0.1:2023`，可通过 SSH 端口转发访问。升级时重新加载镜像并用原配置卷重建容器。删除容器用 `docker rm -f daestudio`，确认丢弃全部配置后再执行 `docker volume rm daestudio-config`。
@@ -48,7 +48,7 @@ docker run -d --name daestudio --restart unless-stopped \
 旧版本缺少本地脚本，或已经单独卸掉面板时，可下载固定版本脚本执行彻底卸载：
 
 ```sh
-f="$(mktemp)" && curl -fL https://github.com/skylink9119/DaeStudio/releases/download/v2.1.3/uninstall.sh -o "$f" && sh "$f" purge --yes
+f="$(mktemp)" && curl -fL https://github.com/skylink9119/DaeStudio/releases/download/v2.2.0/uninstall.sh -o "$f" && sh "$f" purge --yes
 ```
 
 
@@ -120,6 +120,29 @@ make build-all
 在「DNS 请求规则」或「DNS 响应规则」中选择「新增」或「编辑」。匹配表达式只填写条件，例如 `qname(geosite:cn)` 或 `upstream(googledns)`。在下拉框中指定动作或上游。新规则追加到末尾，可以上下移动、停用，或在编辑窗口中删除。请求兜底和响应兜底可以分别设置。IPv6 策略生成的自动规则在「日志与体检」中管理。
 
 「配置文件」中的「备份已保存配置」只备份服务器上已保存的版本。若要留存尚未应用的源码草稿，请先下载 `.dae` 文件。
+
+## 软路由内存优化
+
+v2.2.0 减少了大订阅生成配置、校验策略组和轮询连接时的重复分配。连接统计复用端点索引，后台域名解析最多使用 6 个工作协程。GeoIP 和 GeoSite 在分流模拟时按需读取。
+
+快照逐条加载，正文达到 32 KiB 时尝试在内存中压缩。磁盘上的 `state.json` 仍保留完整 JSON，可供旧版读取。面板初始化与保存接口只返回快照的 ID、名称和时间。普通配置保存会保留服务端快照，创建、恢复和删除请使用专用接口。
+
+## 运行分析与诊断
+
+面板仍由 dae 负责转发。以下诊断借鉴了 [Honk 的运行观测与分流模拟](https://github.com/daeuniverse/honk/blob/a723c14/doc/zh/reference/api.md)，无需安装第二个内核。
+
+- **运行分析** 展示最近 1、5、15 或 60 分钟的上下行速率、内存和连接数。浏览器复用面板已有采样，最多保留 1,500 个点。关闭页面或刷新后清空，空白处表示没有采样。
+- **近期连接** 汇总 dae 日志中每台设备最近的 30 条转发记录，可按设备、目标、协议、出口和节点筛选。需要记录连接时，将日志级别设为 `info` 或 `debug`。点击「模拟分流」会带入已知的地址、端口和协议。
+- **分流模拟** 按面板生成的分流顺序检查当前表单或分流 DSL，不发送目标流量。结果列出配置行号、命中过程与预计出口。未应用的整份 `config.dae` 源码草稿不参与模拟。缺少必要输入、数据文件或使用暂不支持的表达式时，结果会标为待确认。历史出口与按现有配置推演的结果可能不同。
+- **DNS 查询** 在面板所在主机查询指定域名的 A 或 AAAA 记录，支持系统解析器及已保存的 dae 本机 DNS 监听。点击返回的地址旁的「模拟分流」可继续排查。最多 12 条查询保留在当前页面，可随时清空。本地预览不发送 DNS 查询。
+- **健康优选** 使用当前页面最近 10 分钟内每节点最多 10 次同类测速。最近一次异常的节点不参与推荐。代理 HTTP 结果优先于入口探测，候补会避开相同入口地址和端口。点击「选用」才固定出口。该功能不会更改 dae 的自动选路算法。
+- TCP 入口测速按地址族交错尝试至多 6 个已验证的地址，每个节点最多 2 个并发尝试。有效结果返回后会取消其余尝试。QUIC 仍逐个尝试。
+
+### 已运行 Honk 的主机（可选）
+
+[Honk](https://github.com/daeuniverse/honk) 是独立的 Linux 代理引擎。只读观测默认关闭。若同机已有提供 Native API v1 的实例，可为面板服务设置 `DAESTUDIO_HONK_ADDR`，例如 `127.0.0.1:9527`。使用静态令牌鉴权时，将对应凭证放在服务端环境变量 `DAESTUDIO_HONK_TOKEN` 中。启用面板登录保护，重启面板并登录后，在「运行分析」点击「读取状态」。
+
+只读观测仅向指定的回环地址请求版本、运行状态、内存、DNS 缓存用量和策略组摘要。不会自行启动 Honk、切换内核、修改配置或开启第二套流量接管。Honk 特有的 XDP、TUN、DNS v2、链式出站和内核 Score 策略不会被写入 dae 配置。
 
 ## 📦 Linux / OpenWrt 生产环境部署
 

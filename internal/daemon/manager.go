@@ -316,6 +316,14 @@ func (m *Manager) WriteConfigFile(cfg string) error {
 
 // WritePrivateFile atomically replaces a configuration or state file while preserving symlinks.
 func WritePrivateFile(path string, data []byte) error {
+	return WritePrivateStream(path, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+// WritePrivateStream keeps the old file in place until the entire new file is synced.
+func WritePrivateStream(path string, write func(io.Writer) error) error {
 	targetPath := path
 	if resolved, err := filepath.EvalSymlinks(path); err == nil && resolved != "" {
 		targetPath = resolved
@@ -325,7 +333,7 @@ func WritePrivateFile(path string, data []byte) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if _, err := f.Write(data); err != nil {
+	if err := write(f); err != nil {
 		f.Close()
 		return err
 	}
@@ -721,7 +729,7 @@ func (m *Manager) reloadCurrentConfig(pid int, abortConnections bool) error {
 
 func (m *Manager) SyncNodeEndpoints(targets []EndpointTarget) {
 	if m.traffic != nil {
-		m.traffic.SyncTargets(targets)
+		m.traffic.syncTargets(targets, !m.mockMode)
 	}
 }
 
