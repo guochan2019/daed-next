@@ -200,6 +200,16 @@ func ParseUCIPolicy(data []byte) (*UCIPolicy, []string, error) {
 	return p, warnings, nil
 }
 
+const ipv4TCPProbe = "http://cp.cloudflare.com,1.1.1.1"
+const ipv4UDPProbe = "dns.google:53,8.8.8.8"
+
+func (p *UCIPolicy) dnsPreference() int {
+	if !p.Proxy && p.Mode == "ipv4_only" {
+		return 4
+	}
+	return 0
+}
+
 func ipv4Probe(raw, fallback string) string {
 	parts := strings.Split(raw, ",")
 	if strings.TrimSpace(parts[0]) == "" {
@@ -269,25 +279,20 @@ func (p *UCIPolicy) render(st model.AppState, legacyOrder bool) string {
 	}
 	st = runtimeState(st)
 	if !p.Proxy {
-		const tcp = "http://cp.cloudflare.com,1.1.1.1"
-		const udp = "dns.google:53,8.8.8.8"
-		st.Global.TcpCheckUrl = ipv4Probe(st.Global.TcpCheckUrl, tcp)
-		st.Global.UdpCheckDns = ipv4Probe(st.Global.UdpCheckDns, udp)
+		st.Global.TcpCheckUrl = ipv4Probe(st.Global.TcpCheckUrl, ipv4TCPProbe)
+		st.Global.UdpCheckDns = ipv4Probe(st.Global.UdpCheckDns, ipv4UDPProbe)
 		st.Groups = append([]model.Group(nil), st.Groups...)
 		for i := range st.Groups {
 			g := &st.Groups[i]
 			if g.TcpCheckUrl != "" {
-				g.TcpCheckUrl = ipv4Probe(g.TcpCheckUrl, tcp)
+				g.TcpCheckUrl = ipv4Probe(g.TcpCheckUrl, ipv4TCPProbe)
 			}
 			if g.UdpCheckDns != "" {
-				g.UdpCheckDns = ipv4Probe(g.UdpCheckDns, udp)
+				g.UdpCheckDns = ipv4Probe(g.UdpCheckDns, ipv4UDPProbe)
 			}
 		}
 	}
-	st.DNS.IpVersionPrefer = 0
-	if !p.Proxy && p.Mode == "ipv4_only" {
-		st.DNS.IpVersionPrefer = 4
-	}
+	st.DNS.IpVersionPrefer = p.dnsPreference()
 	return renderConfig(st, p, legacyOrder)
 }
 

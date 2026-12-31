@@ -312,3 +312,217 @@ test("mobile routing keeps long expressions and all controls within the panel in
     }), "routing overflow at " + width);
   }
 });
+
+test("DNS rule form edits, orders and deletes local rules without applying the draft", async t => {
+  const upstreams = ["local", "backup"].map(tag => ({tag, url: "udp://192.0.2.1:53"}));
+  const dns = {upstreams, requestRules: [{id:"first", enabled:true, expr:"qname(geosite:cn)", target:"local"}]};
+  const page = await panel(t, { dns });
+  const saves = await recordSaves(page);
+  await page.click('[data-tab="system"]');
+  await page.fill("#dns-bind", "127.0.0.1:5353");
+  await page.click('[data-dns-add="request"]');
+  await page.fill("#dns-rule-expr", "qname(test) -> backup");
+  await page.click("#dns-rule-save");
+  assert.ok(await page.isVisible("#dns-rule-expr:invalid"));
+  await page.fill("#dns-rule-expr", "qname(suffix:example.test)");
+  await page.selectOption("#dns-rule-target", "reject");
+  await page.fill("#dns-rule-comment", "测试例外");
+  await page.click("#dns-rule-save");
+  await page.click('[data-dns-rows="request"] [data-dns-up="1"]');
+  await page.click('[data-dreq-tog="0"] + .toggle-slider');
+  await page.click('[data-dns-add="response"]');
+  await page.fill("#dns-rule-expr", "upstream(local)");
+  await page.selectOption("#dns-rule-target","accept");
+  await page.click("#dns-rule-save");
+  await page.selectOption("#dns-resp-fb", "backup");
+  await page.click('[data-dns-rows="request"] [data-dns-edit="0"]');
+  await page.fill("#dns-rule-expr","qname(canceled)");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.inputValue("#dns-bind"), "127.0.0.1:5353");
+  await page.click('[data-dns-rows="request"] [data-dns-edit="1"]');
+  await page.click("#dns-rule-remove");
+  await page.click("#dns-rule-confirm");
+  await page.click("#dns-m-dsl");
+  const text = await page.inputValue("#dns-raw-txt");
+  assert.match(text, /# 测试例外\s+# \[Disabled\] qname\(suffix:example\.test\) -> reject/);
+  assert.doesNotMatch(text, /canceled|geosite:cn/);
+  assert.match(text, /upstream\(local\) -> accept\s+fallback: backup/);
+  assert.equal(saves.length,0);
+});
+
+test("routing editor rejects empty conditions instead of silently dropping them", async t => {
+  const page = await panel(t);
+  await page.click('[data-tab="rules"]');
+  await page.click("#rt-add");
+  await page.click("#m-r-addc");
+  await page.fill('[data-c-v="1"]', "  ");
+  await page.click("#m-s");
+  assert.ok(await page.isVisible('[data-c-v="1"]:invalid'));
+  await page.fill('[data-c-v="1"]', "443");
+  await page.click("#m-s");
+  assert.match(await page.textContent(".rule-expression"), /dport\(443\)/);
+});
+
+test("subscription refresh preserves a focused group rename, caret and later save", async t => {
+  const page = await panel(t, { routing: { ...state.routing, fallback: "proxy" } });
+  const saves = await recordSaves(page);
+  await page.click('[data-tab="proxies"]');
+  await delayedClick(page, "[data-sub-sync]", "subscriptions/parse", async () => {
+    await page.click('[data-tab="groups"]');
+    await page.fill("#g-name", "renamed");
+    await page.locator("#g-name").evaluate(input => input.setSelectionRange(2, 4));
+  }, { ok: true, addedCount: 1, state: { ...state, revision: "2" } });
+  assert.ok(await page.isVisible("#g-name:focus"));
+  assert.equal(await page.inputValue("#g-name"), "renamed");
+  assert.deepEqual(await page.locator("#g-name").evaluate(el => [el.selectionStart, el.selectionEnd]), [2, 4]);
+  await page.keyboard.press("Control+s");
+  await page.locator('#apply-status[data-phase="success"]').waitFor();
+  assert.equal(saves[0].groups[0].name, "renamed");
+  assert.equal(saves[0].routing.fallback, "renamed");
+  assert.equal(saves[0].revision, "2");
+});
+
+test("invalid intermediate group names cannot strand routing DSL references", async t => {
+  const routing = { ...state.routing, mode: "dsl", rawDsl: "domain(example.test) -> proxy\nfallback: proxy" };
+  const page = await panel(t, { routing });
+  const saves = await recordSaves(page);
+  await page.click('[data-tab="groups"]');
+  for (const invalid of ["AI Group", "1bad", "-bad", "中", "a.b"]) {
+    await page.fill("#g-name", invalid);
+    await page.click("#g-desc");
+    assert.equal(await page.textContent(".group-nav-item.active .mono"), "proxy");
+    await page.click("#btn-save-apply");
+    assert.ok(await page.isVisible("#g-name:invalid:focus"));
+  }
+  assert.equal(saves.length, 0);
+  await page.fill("#g-name", "AI_Group-1");
+  await page.click('[data-tab="rules"]');
+  assert.equal(await page.inputValue("#rt-dsl-area"), "domain(example.test) -> AI_Group-1\nfallback: AI_Group-1");
+});
+
+test("removing a subscription keeps ID and legacy tag constraints until explicitly removed", async t => {
+  const groups = [{ ...state.groups[0], filter: { subIds: ["s"], subTags: ["test"] } }];
+  const nodes = [...state.nodes, { ...state.nodes[0], id: "other", tag: "other", name: "Other", subId: "" }];
+  const page = await panel(t, { groups, nodes });
+  assert.equal(await page.locator('[data-pick-id="other"]').count(), 0);
+  await page.click('[data-tab="proxies"]');
+  await page.click("[data-sub-del]");
+  await page.click('[data-tab="overview"]');
+  assert.equal(await page.locator("[data-pick-id]").count(), 0);
+  await page.click('[data-tab="groups"]');
+  await page.click('[data-g-remove-filter="subIds"]');
+  assert.match(await page.textContent("#group-matches"), /0 个节点/);
+  await page.click('[data-g-remove-filter="subTags"]');
+  assert.match(await page.textContent("#group-matches"), /1 个节点/);
+});
+
+test("a removed manual selection remains restricted and an inactive pin never falls back to another node", async t => {
+  const groups = [
+    { ...state.groups[0], filter: { manualNodeTags: ["demo"] } },
+    { ...state.groups[0], name: "pinned", policy: "fixed", pinnedNodeId: "n", pinnedNodeTag: "demo" }
+  ];
+  const nodes = [...state.nodes, { ...state.nodes[0], id: "other", tag: "other", name: "Other" }];
+  const page = await panel(t, { groups, nodes });
+  await page.click('[data-tab="proxies"]');
+  await page.click('[data-nd-del="n"]');
+  await page.click('[data-tab="overview"]');
+  assert.equal(await page.locator('[data-fold-group="proxy"] [data-pick-id]').count(), 0);
+  assert.match(await page.textContent('[data-fold-group="pinned"] .outbound-current'), /固定节点不可用/);
+  assert.equal(await page.getAttribute('[data-fold-group="pinned"] [data-pick-id="other"]', "aria-pressed"), "false");
+  await page.click('[data-tab="groups"]');
+  await page.click('[data-g-remove-filter="manualNodeTags"]');
+  assert.match(await page.textContent("#group-matches"), /1 个节点/);
+  await page.click('[data-g-nav="1"]');
+  assert.equal(await page.inputValue("#g-pol"), "fixed");
+  assert.equal(await page.textContent("#group-preview"), "filter: name(regex: '^$')");
+  await page.selectOption("#g-pol", "min_moving_avg");
+  assert.match(await page.textContent("#group-matches"), /1 个节点/);
+});
+
+test("explicit pin identity survives disabling a node and ambiguous legacy tags never select arbitrarily", async t => {
+  const groups = [
+    { ...state.groups[0], policy: "fixed", pinnedNodeId: "n", pinnedNodeTag: "demo" },
+    { ...state.groups[0], name: "legacy", policy: "fixed", pinnedNodeTag: "demo" },
+    { ...state.groups[0], name: "position", policy: "fixed", fixedIndex: 1 }
+  ];
+  const nodes = [...state.nodes, { ...state.nodes[0], id: "other", name: "Other" }];
+  const page = await panel(t, { groups, nodes });
+  const selected = group => page.locator('[data-fold-group="' + group + '"] [data-pick-id][aria-pressed="true"]');
+  assert.equal(await selected("legacy").count(), 0);
+  assert.equal(await selected("position").getAttribute("data-pick-id"), "other");
+  assert.equal(await selected("proxy").getAttribute("data-pick-id"), "n");
+  for (const enabled of [false, true]) {
+    await page.click('[data-tab="proxies"]');
+    await page.click('[data-nd-tog="n"] + .toggle-slider');
+    await page.click('[data-tab="overview"]');
+    if (enabled) assert.equal(await selected("proxy").getAttribute("data-pick-id"), "n");
+    else assert.equal(await selected("proxy").count(), 0);
+  }
+});
+
+test("converting a pinned group to raw mode keeps its underlying candidate filter", async t => {
+  const groups = [{ ...state.groups[0], policy: "fixed", pinnedNodeId: "n", filter: { subIds: ["s"] } }];
+  const nodes = [
+    ...state.nodes,
+    { ...state.nodes[0], id: "b", tag: "backup", name: "Backup" },
+    { ...state.nodes[0], id: "m", tag: "manual", name: "Manual", subId: "" },
+  ];
+  const page = await panel(t, { groups, nodes });
+  await page.click('[data-tab="groups"]');
+  await page.click("#g-mode-raw");
+  assert.equal(await page.inputValue("#g-raw"), "filter: name(demo, backup)");
+  assert.equal(await page.textContent("#group-preview"), "filter: name(demo)");
+  await page.selectOption("#g-pol", "min_moving_avg");
+  assert.equal(await page.textContent("#group-preview"), "filter: name(demo, backup)");
+});
+
+test("a failed config preview never offers stale generated text for applying and allows retry", async t => {
+  const page = await panel(t);
+  await page.click('[data-tab="system"]');
+  await page.click('[data-sys-tab="configfile"]');
+  await page.waitForSelector("#cfg-raw-editor");
+  await page.click('[data-sys-tab="netdns"]');
+  await page.fill("#dns-bind","127.0.0.1:5353");
+  const url = origin + "/api/v1/config/render";
+  await page.route(url, route => route.fulfill({ status: 500, json: { error: "未能生成配置" } }), { times: 1 });
+  await page.click('[data-sys-tab="configfile"]');
+  await page.waitForSelector("#cfg-retry");
+  assert.equal(await page.locator("#cfg-raw-editor, #cfg-btn-apply-raw").count(), 0);
+  await page.click("#cfg-retry");
+  await page.waitForSelector("#cfg-raw-editor");
+  let prompt;
+  page.once("dialog", dialog => { prompt = dialog.message(); return dialog.dismiss(); });
+  await page.click("#cfg-btn-snap");
+  assert.match(prompt, /不含本页的草稿/);
+  await page.click('[data-sys-tab="netdns"]');
+  assert.equal(await page.inputValue("#dns-bind"),"127.0.0.1:5353");
+});
+
+test("narrow screens keep rule fields, delete actions, and snapshots within reach", async t => {
+  const groups = [...state.groups, { ...state.groups[0], name: "secondary_".repeat(6) }];
+  const routing = { ...state.routing, fallback:"proxy" };
+  const snapshots = [{ id:"s1", name: "backup_".repeat(10), createdAt: "2026-12-01T00:00:00Z" }];
+  const page = await panel(t, {groups,routing,snapshots});
+  await page.setViewportSize({width:320, height:680});
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const tab = async id => {
+    await page.click("#btn-mobile-menu");
+    await page.click(`[data-tab="${id}"]`);
+  };
+  const fits = selector => page.locator(selector).evaluateAll(items =>
+    items.length && items.every(el => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth + 1));
+  await tab("rules");
+  await page.click("#rt-add");
+  await page.click("#m-r-addc");
+  assert.ok(await fits("#modal-body, #modal-footer, .rule-condition"));
+  assert.ok((await page.locator('[data-c-v="1"]').boundingBox()).width > 180);
+  await page.keyboard.press("Escape");
+  await tab("groups");
+  await page.click("#g-del");
+  assert.ok(await fits("#modal-body, #modal-footer, .group-migrations"));
+  await page.click("#m-del-cancel");
+  await tab("system");
+  await page.click('[data-sys-tab="configfile"]');
+  await page.waitForSelector("[data-snap-rev]");
+  assert.ok(await fits(".table-wrap, .snapshots-table"));
+});

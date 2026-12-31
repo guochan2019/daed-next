@@ -205,3 +205,101 @@ func TestFallbackEditDoesNotMoveUserIPv6RulesOrStackGuards(t *testing.T) {
 		t.Fatal("explicit rule lost or automatic guard persisted")
 	}
 }
+
+func TestGeneratedConfigOnlyReparsesEditedBlocks(t *testing.T) {
+	for _, mode := range []string{"", "direct_all", "ipv4_only"} {
+		t.Run("mode_"+mode, func(t *testing.T) {
+			st := model.DefaultState()
+			st.IPv6Mode = mode
+			var p *UCIPolicy
+			if mode != "" {
+				p = &UCIPolicy{Mode: mode}
+			}
+			st.Groups[0].CheckInterval = "120s"
+			st.Groups[1].Enabled = false
+			st.DNS.Mode = "dsl"
+			st.DNS.RawDSL = "cache_size: 2048\nupstream { local: 'udp://192.0.2.1:53' }\nrouting { request { fallback: local } }"
+			st.Routing.Mode = "dsl"
+			st.Routing.RawDSL = "# keep this custom comment\n" + ipv6Direct + "\nfallback: proxy"
+			st.Global.TcpCheckUrl = "http://example.test,192.0.2.1,2001:db8::1"
+			st.Global.UdpCheckDns = "example.test:53,192.0.2.1,2001:db8::1"
+			cfg := strings.Replace(p.Render(st), "log_level: "+st.Global.LogLevel, "log_level: debug", 1)
+			got, err := ParseConfigDAE(strings.ReplaceAll(cfg, "\n", "\r\n"), st)
+			if err != nil || got.Global.LogLevel != "debug" {
+				t.Fatalf("failed to apply the log level: %v", err)
+			}
+			if !reflect.DeepEqual(got.Groups, st.Clone().Groups) {
+				t.Error("filter settings or disabled groups lost when only editing log level")
+			}
+			if !reflect.DeepEqual(got.DNS, st.DNS) || !reflect.DeepEqual(got.Routing, st.Routing) {
+				t.Error("unchanged native DSL was converted to visual mode")
+			}
+			if got.Global.TcpCheckUrl != st.Global.TcpCheckUrl || got.Global.UdpCheckDns != st.Global.UdpCheckDns {
+				t.Error("IPv4 runtime probes replaced the original dual-stack probes")
+			}
+			edited := strings.Replace(p.Render(st), "check_interval: 120s", "check_interval: 180s", 1)
+			got, err = ParseConfigDAE(edited, st)
+			if err != nil || got.Groups[0].CheckInterval != "180s" {
+				t.Fatalf("ignored explicitly edited group: %v", err)
+			}
+		})
+	}
+}
+
+func TestEditedDNSDoesNotAdoptManagedAddressPreference(t *testing.T) {
+	for _, mode := range []string{"direct_all", "ipv4_only"} {
+		st := model.ProductionDefaults()
+		st.IPv6Mode = mode
+		st.DNS.IpVersionPrefer = 6
+		p := &UCIPolicy{Mode: mode}
+		for _, withNodes := range []bool{false, true} {
+			if withNodes {
+				st.Nodes = []model.Node{{ID: "one", Tag: "one", Enabled: true, URI: "trojan://test@192.0.2.1:443#one"}}
+			}
+			edited := strings.Replace(p.Render(st), st.DNS.Bind, "127.0.0.1:15354", 1)
+			got, err := ParseConfigDAE(edited, st)
+			if err != nil || got.DNS.Bind != "127.0.0.1:15354" || got.DNS.IpVersionPrefer != 6 || len(got.DNS.Upstreams) != len(st.DNS.Upstreams) {
+				t.Errorf("mode = %s, with nodes = %v: edited bind lost draft preference or template, got preference %d, err %v", mode, withNodes, got.DNS.IpVersionPrefer, err)
+			}
+		}
+	}
+}
+
+func TestDuplicateDisabledGuardsRoundTrip(t *testing.T) {
+	st := model.DefaultState()
+	st.IPv6Mode = "direct_all"
+	st.Routing = model.RoutingConfig{Mode: "visual", Fallback: "proxy", Rules: []model.RoutingRule{
+		{Enabled: false, RawExpr: "domain(full:example.test)", Outbound: "proxy"},
+		{Enabled: true, RawExpr: "domain(full:example.test)", Outbound: "proxy"},
+		{Enabled: true, RawExpr: "domain(full:block.test)", Outbound: "block"},
+	}}
+	p := &UCIPolicy{Mode: st.IPv6Mode}
+	edited := strings.Replace(p.Render(st), "fallback: proxy", "fallback: direct", 1)
+	got, err := ParseConfigDAE(edited, st)
+	if err != nil || p.Render(got) != edited {
+		t.Fatalf("disabled and enabled copies of a rule stacked IPv4 guards: %v", err)
+	}
+	p.Proxy = true
+	if strings.Contains(p.Render(got), "ipversion(4) &&") {
+		t.Fatal("automatic IPv4 guard persisted")
+	}
+}
+
+func TestDNSChangePreservesManualAliasAndPin(t *testing.T) {
+	st := model.DefaultState()
+	st.Nodes = []model.Node{{ID: "manual-id", Tag: "JP / Tokyo", Name: "home", Enabled: true, URI: "trojan://demo@192.0.2.1:443#manual"}}
+	st.Groups = []model.Group{{ID: "proxy-id", Name: "proxy", Mode: "smart", Policy: "fixed", PinnedNodeID: st.Nodes[0].ID, PinnedNodeTag: st.Nodes[0].Tag, Enabled: true}}
+	st.Routing.Rules = nil
+	const oldURL = "udp://223.5.5.5:53"
+	const newURL = "udp://192.0.2.3:53"
+	edited := strings.Replace(RenderConfig(st), oldURL, newURL, 1)
+	got, err := ParseConfigDAE(edited, st)
+	if err != nil || got.DNS.Upstreams[0].URL != newURL || !reflect.DeepEqual(got.Nodes, st.Nodes) || ValidateOutbounds(got) != nil {
+		t.Fatalf("changed manual identity or pin after a DNS edit: %v", err)
+	}
+	changedNode := strings.Replace(RenderConfig(st), "192.0.2.1:443", "192.0.2.2:443", 1)
+	got, err = ParseConfigDAE(changedNode, st)
+	if err != nil || len(got.Nodes) != 1 || got.Nodes[0].Address != "192.0.2.2" || ValidateOutbounds(got) != nil {
+		t.Fatalf("ignored an edited manual node: %v", err)
+	}
+}

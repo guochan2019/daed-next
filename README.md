@@ -30,7 +30,7 @@ docker load -i daestudio-docker-amd64.tar.gz
 docker run -d --name daestudio --restart unless-stopped \
   --privileged --network host --ulimit memlock=-1:-1 \
   -v /sys/fs/bpf:/sys/fs/bpf -v daestudio-config:/etc/dae \
-  daestudio:v2.1.2-amd64
+  daestudio:v2.1.3-amd64
 ```
 
 容器使用宿主网络并有权修改宿主机的网络规则。请先停止同机其他 dae 实例。面板默认监听宿主机 `127.0.0.1:2023`，可通过 SSH 端口转发访问。升级时重新加载镜像并用原配置卷重建容器。删除容器用 `docker rm -f daestudio`，确认丢弃全部配置后再执行 `docker volume rm daestudio-config`。
@@ -48,7 +48,7 @@ docker run -d --name daestudio --restart unless-stopped \
 旧版本缺少本地脚本，或已经单独卸掉面板时，可下载固定版本脚本执行彻底卸载：
 
 ```sh
-f="$(mktemp)" && curl -fL https://github.com/skylink9119/DaeStudio/releases/download/v2.1.2/uninstall.sh -o "$f" && sh "$f" purge --yes
+f="$(mktemp)" && curl -fL https://github.com/skylink9119/DaeStudio/releases/download/v2.1.3/uninstall.sh -o "$f" && sh "$f" purge --yes
 ```
 
 
@@ -111,9 +111,15 @@ make build-all
 
 如果候选节点已删除、已停用，或切换会让正在使用的策略组没有出口，面板会显示原因并保留上一次配置。节点订阅缓存在本机，切换已导入订阅源时无需重新下载。需要修改其他分流规则时，可在「策略组管理」和「分流规则」编辑。
 
+删除或停用唯一的订阅来源、手动节点时，策略组仍保留原筛选条件。在「策略组管理」中可移除失效条件或改选来源。明确固定的节点失效后，请重新指定节点或主动切回自动选择。
+
 ## DNS 上游与兜底规则
 
 在「系统与日志 → 网络与 DNS」管理上游。表单未指定请求兜底时，面板使用列表中的最后一个上游，没有上游时使用 `asis`。响应兜底默认为 `accept`。删除被引用的上游时，可选择替代上游，确认后会一并迁移相关规则和兜底配置。点击「保存并应用」生效。
+
+在「DNS 请求规则」或「DNS 响应规则」中选择「新增」或「编辑」。匹配表达式只填写条件，例如 `qname(geosite:cn)` 或 `upstream(googledns)`。在下拉框中指定动作或上游。新规则追加到末尾，可以上下移动、停用，或在编辑窗口中删除。请求兜底和响应兜底可以分别设置。IPv6 策略生成的自动规则在「日志与体检」中管理。
+
+「配置文件」中的「备份已保存配置」只备份服务器上已保存的版本。若要留存尚未应用的源码草稿，请先下载 `.dae` 文件。
 
 ## 📦 Linux / OpenWrt 生产环境部署
 

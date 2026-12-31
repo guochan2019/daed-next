@@ -22,6 +22,9 @@ export function dnsFormError(dns) {
   return "";
 }
 
+// Skip quoted literals and only consider complete upstream() parameters.
+const upstreamCalls = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\bupstream\s*\(([^()]*)\)/g;
+
 // Plan a removal without modifying the draft. Count affected rules once, even
 // when the same upstream occurs in both the condition and the destination.
 export function removeUpstream(dns, index, replacement) {
@@ -41,8 +44,7 @@ export function removeUpstream(dns, index, replacement) {
   }
   function migrate(rule) {
     const target = rule.target?.trim() === tag ? replacement : rule.target;
-    // Skip quoted literals and only replace complete parameters of upstream().
-    const expr = rule.expr?.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\bupstream\s*\(([^()]*)\)/g,
+    const expr = rule.expr?.replace(upstreamCalls,
       (call, args) => {
         if (args === undefined) return call;
         const updated = args.split(",").map(arg => {
@@ -59,4 +61,28 @@ export function removeUpstream(dns, index, replacement) {
   next.requestRules = (dns.requestRules || []).map(migrate);
   next.responseRules = (dns.responseRules || []).map(migrate);
   return { next, affected };
+}
+
+// Check common form mistakes. The core remains the authority for DSL syntax.
+export function dnsExpressionError(expr, upstreams) {
+  if (!expr.trim()) return "请填写匹配表达式";
+  const bare = expr.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, "value");
+  if (/['"]/.test(bare)) return "请补全条件中的引号";
+  if (/->|[#{};\r\n]/.test(bare)) return "这里只填写条件，请在下方选择目标";
+  let depth = 0;
+  for (const c of bare) {
+    if (c === "(") depth++;
+    if (c === ")") depth--;
+    if (depth < 0) break;
+  }
+  if (depth || !bare.includes("(") || /\(\s*\)/.test(bare)) return "请检查匹配条件及括号";
+  const tags = new Set(upstreams.map(up => up.tag));
+  for (const [, args] of expr.matchAll(upstreamCalls)) {
+    if (args === undefined) continue;
+    for (const part of args.split(",")) {
+      const name = part.trim().replace(/^(['"])(.*)\1$/, "$2");
+      if (!tags.has(name)) return `找不到 DNS 上游「${name}」`;
+    }
+  }
+  return "";
 }
