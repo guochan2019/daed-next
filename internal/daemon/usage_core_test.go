@@ -235,6 +235,7 @@ func TestUsageCoreVersionRestrictions(t *testing.T) {
 		stable := v == "v2.1.3"
 		if validCoreInstall(v, "", false) != (stable || v == usageCoreVersion) ||
 			validCoreInstall(v, "v2.1.3", true) != stable || validCoreInstall(v, v, true) != stable ||
+			validCoreInstall(v, "latest", true) != stable || validCoreInstall(v, "latest", false) ||
 			validCoreInstall(v, "v2.1.4", true) || validCoreInstall(v, "", true) {
 			t.Fatalf("wrong acceptance for %q", v)
 		}

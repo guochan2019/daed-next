@@ -168,7 +168,10 @@ func validCoreInstall(version, expected string, online bool) bool {
 	if !online && expected == "" && version == usageCoreVersion {
 		return true
 	}
-	return stableCoreVersion.MatchString(version) && (!online && expected == "" || version == expected)
+	// Independent mirrors can agree on a digest without exposing a tag.
+	// In that case the verified download must still be a stable release.
+	return stableCoreVersion.MatchString(version) &&
+		(version == expected || !online && expected == "" || online && expected == "latest")
 }
 
 func (m *Manager) CheckCore(ctx context.Context) (CoreRelease, error) {
