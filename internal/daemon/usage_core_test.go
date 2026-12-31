@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -182,5 +183,60 @@ func TestReadCoreUsageStreamingBoundaries(t *testing.T) {
 				t.Fatalf("unexpected groups: %d, error=%v", len(got.Outbounds), err)
 			}
 		})
+	}
+}
+
+func TestUsageCounterSourceAndHealth(t *testing.T) {
+	const epoch = "2026-12-01T08:00:00+08:00"
+	for _, tc := range []struct {
+		title, field, hint, status string
+		fallback, omitDirect       bool
+	}{
+		{"inline enabled", "\"daestudio_direct_status\":\"active\",", epoch, "active", false, false},
+		{"inline partial", "\"daestudio_direct_status\":\"partial\",", epoch, "partial", false, false},
+		{"inline disabled", "\"daestudio_direct_status\":\"disabled\",", "", "disabled", false, false},
+		{"managed relay", "", epoch, "disabled", false, false},
+		{"new process", "", "2026-12-02T08:00:00+08:00", "active", true, false},
+		{"normal poll", "", "", "active", true, false},
+		{"malformed extension", "\"daestudio_direct_status\":true,", epoch, "active", true, false},
+		{"empty extension", "\"daestudio_direct_status\":null,", epoch, "active", true, false},
+		{"unknown extension", "\"daestudio_direct_status\":\"other\",", epoch, "active", true, false},
+		{"duplicate status", "\"daestudio_direct_status\":\"active\",\"daestudio_direct_status\":\"disabled\",", epoch, "active", true, false},
+		{"missing direct", "\"daestudio_direct_status\":\"active\",", epoch, "partial", true, true},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			body := "{" + tc.field + usageFixture[1:]
+			if tc.omitDirect {
+				body = strings.Replace(body, "direct\"", "other\"", 1)
+			}
+			var checks atomic.Int32
+			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/runtime/outbounds" {
+					fmt.Fprint(w, body)
+					return
+				}
+				checks.Add(1)
+				fmt.Fprint(w, "{\"enabled\":true,\"attached\":true}")
+			}))
+			defer h.Close()
+			u, err := ReadCoreUsageForRelay(context.Background(), h.Listener.Addr().String(), "", tc.hint)
+			if err != nil || u.DirectStatus != tc.status || u.Combined != (tc.field != "" && !tc.fallback) || (checks.Load() != 0) != tc.fallback || u.Outbounds[0].Download != 900 {
+				t.Fatalf("got %+v (%v), checks=%d", u, err, checks.Load())
+			}
+		})
+	}
+}
+
+func TestUsageCoreVersionRestrictions(t *testing.T) {
+	if coreBaseVersion(usageCoreVersion) != "v2.1.3" || coreBaseVersion("v2.1.3-other") != "v2.1.3-other" {
+		t.Fatal("unexpected version normalization")
+	}
+	for _, v := range []string{"v2.1.3", usageCoreVersion, "v2.1.3-daestudio.2", "v2.1.3-local", "invalid", ""} {
+		stable := v == "v2.1.3"
+		if validCoreInstall(v, "", false) != (stable || v == usageCoreVersion) ||
+			validCoreInstall(v, "v2.1.3", true) != stable || validCoreInstall(v, v, true) != stable ||
+			validCoreInstall(v, "v2.1.4", true) || validCoreInstall(v, "", true) {
+			t.Fatalf("wrong acceptance for %q", v)
+		}
 	}
 }

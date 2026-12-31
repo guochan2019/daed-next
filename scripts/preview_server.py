@@ -28,7 +28,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB_DIR = os.path.join(ROOT_DIR, "web")
-PANEL_VERSION = "v2.2.1"
+PANEL_VERSION = "v2.2.2"
 
 REGION_REGEX_MAP = {
     "HK": r"HK|Hong\s*Kong|香港|港",

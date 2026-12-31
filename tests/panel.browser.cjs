@@ -684,3 +684,100 @@ test("outbound monitoring only changes after explicit save and never triggers a 
   assert.equal(requests[0].usageMode,"full");
   assert.equal(requests[0].apply,false);
 });
+
+// Drive the same refresh hook as the 2.5 s telemetry loop, without real-time sleeps.
+async function usagePolling(t) {
+  const page = await panel(t);
+  const reply = {
+    ...replies.usage, mock: false, mode: "relay",
+    core: { since: "2026-12-01T12:00:00Z", directStatus: "disabled",
+      outbounds: [{ name: "proxy", upload: 10, download: 30, failures: 0 }] }
+  };
+  let requests = 0;
+  await page.route(origin + "/api/v1/clients", route => route.fulfill({ json: { ok: true, clients: [] } }));
+  await page.route(origin + "/api/v1/usage", route => {
+    requests++;
+    return route.fulfill({ json: reply });
+  });
+  await page.evaluate(() => {
+    window.pollTime = 0;
+    performance.now = () => window.pollTime;
+  });
+  await page.click('[data-tab="analysis"]');
+  await page.waitForSelector(".usage-row");
+  const advance = async seconds => {
+    await page.locator("#usage-panels").evaluate(async (el, secs) => {
+      for (let i = 0; i < secs; i += 2.5) {
+        window.pollTime += 2500;
+        await el.refreshUsage();
+      }
+    }, seconds);
+    return requests;
+  };
+  return { page, reply, advance, requests: () => requests };
+}
+
+test("idle outlets keep the selected row mounted and resume quickly when WAN traffic returns", async t => {
+  const { page, reply, advance } = await usagePolling(t);
+  const row = await page.locator(".usage-row").elementHandle();
+  await row.click();
+  assert.equal(await advance(15), 2);
+  assert.equal(await advance(27.5), 2);
+  assert.equal(await advance(2.5), 3);
+  assert.equal(await advance(57.5), 3);
+  assert.equal(await advance(2.5), 4);
+  // At steady state ten idle minutes need ten requests instead of forty.
+  assert.equal(await advance(600), 14);
+  assert.ok(await row.evaluate(el => el.isConnected && el.getAttribute("aria-pressed") === "true"));
+  await page.evaluate(async () => { (await import("/js/store.js")).store.stats.downloadBps = 1200; });
+  reply.core.outbounds[0].download++;
+  assert.equal(await advance(15), 15);
+  reply.core.outbounds[0].failures++;
+  assert.equal(await advance(15), 16);
+  assert.match(await page.innerText(".usage-legend"), /1 次失败/);
+  reply.core.combined = true;
+  assert.equal(await advance(15), 17);
+  assert.match(await page.innerText(".outlet-card"), /精简出口统计/);
+  reply.core.directStatus = "partial";
+  reply.core.since = "2026-12-02T12:00:00Z";
+  assert.equal(await advance(15), 18);
+  assert.match(await page.innerText(".outlet-card"), /2026-12-02/);
+});
+
+test("usage requests pause in hidden and off-screen views and stop after navigation", async t => {
+  const { page, advance, requests } = await usagePolling(t);
+  await page.evaluate(() => Object.defineProperty(document, "hidden", { configurable: true, value: true }));
+  assert.equal(await advance(90), 1);
+  await page.evaluate(() => { delete document.hidden; });
+  assert.equal(await advance(2.5), 2);
+  await page.locator("#usage-panels").evaluate(el => el.style.transform = "translateY(250vh)");
+  assert.equal(await advance(90), 2);
+  await page.locator("#usage-panels").evaluate(el => el.style.transform = "");
+  assert.equal(await advance(2.5), 3);
+  const old = await page.locator("#usage-panels").elementHandle();
+  await page.click('[data-tab="overview"]');
+  await old.evaluate(el => el.refreshUsage(true));
+  assert.ok(await old.evaluate(el => !el.isConnected));
+  assert.equal(requests(), 3);
+});
+
+test("usage backs off on core and HTTP failures without blocking a manual retry", async t => {
+  const { page, reply, advance } = await usagePolling(t);
+  const core = reply.core;
+  delete reply.core;
+  reply.coreError = "正在等待 dae";
+  assert.equal(await advance(15), 2);
+  assert.match(await page.innerText(".usage-empty"), /正在等待 dae/);
+  assert.equal(await advance(27.5), 2);
+  assert.equal(await advance(2.5), 3);
+  assert.equal(await advance(57.5), 3);
+  delete reply.coreError;
+  reply.ok = false;
+  assert.equal(await advance(2.5), 4);
+  assert.equal(await advance(15), 4);
+  reply.ok = true;
+  reply.core = core;
+  await page.click(".usage-failed button");
+  await page.waitForSelector(".usage-row");
+  assert.equal(await advance(15), 6);
+});

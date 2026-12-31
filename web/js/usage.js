@@ -45,7 +45,7 @@ function usageSettings(actions) {
   const mode = store.state.usageMode || "";
   const options = [
     ["", "关闭", "保留 WAN 用量统计，不启用额外监听。"],
-    ["relay", "仅用户态转发", "统计经过 dae 转发的字节和错误，内核直连流量不计入。"],
+    ["relay", "仅用户态转发", "适合低配设备。统计经过 dae 转发的字节和错误，内核直连流量不计入。"],
     ["full", "转发与内核直连", "额外启用 eBPF 直连统计，每个数据包会增加少量处理。直连字节为估算下限。"],
   ];
   actions.openModal({
@@ -137,7 +137,7 @@ function outletView(data, breakdownData) {
       <div class="usage-legend">${legend || "暂无出口数据"}</div>
     </div>
     <div class="usage-summary" data-outlet-summary>${ratio}</div>
-    <div class="usage-foot">自 ${esc(stamp(core.since))} 起 · dae 出口计数${directShare !== null ? "，含直连估算" : ""}</div>`
+    <div class="usage-foot">自 ${esc(stamp(core.since))} 起 · ${core.combined ? "精简出口统计" : "dae 出口计数"}${directShare !== null ? "，含直连估算" : ""}</div>`
   );
 }
 
@@ -250,17 +250,52 @@ function replaceCard(card, html, bind) {
   if (legend) legend.scrollTop = scrollTop;
 }
 
+function sameOutlets(a, b) {
+  if (!a || !b) return a === b;
+  if (a.since !== b.since || a.combined !== b.combined || a.directStatus !== b.directStatus || a.outbounds.length !== b.outbounds.length)
+    return false;
+  return a.outbounds.every((row, i) => {
+    const prev = b.outbounds[i];
+    return (
+      row.name === prev.name &&
+      row.upload === prev.upload &&
+      row.download === prev.download &&
+      row.failures === prev.failures
+    );
+  });
+}
+
+const activeInterval = 15000;
+const maxInterval = 60000;
+
 // Piggyback on the visible page's existing stats loop, with no background
 // timer. An old request cannot update a page that has been navigated away.
 export function mountUsage(root, actions) {
   let pending = false,
-    next = 0,
+    interval = activeInterval,
+    lastRead = -Infinity,
+    lastTick = 0,
+    hadTraffic = false,
+    lastCore,
     lastDay = "",
-    lastEmpty = "";
+    lastStatus = "";
   root.refreshUsage = async (force = false) => {
-    if (!root.isConnected || pending || (!force && Date.now() < next)) return;
+    if (!root.isConnected || pending || document.hidden) return;
+    const now = performance.now();
+    // Wake an idle card when WAN traffic resumes or the telemetry loop
+    // returns from a background tab. Never let WAN traffic defeat retry limits.
+    const traffic = store.stats.uploadBps > 0 || store.stats.downloadBps > 0;
+    if (lastCore && ((traffic && !hadTraffic) || now - lastTick > activeInterval)) interval = activeInterval;
+    lastTick = now;
+    hadTraffic = traffic;
+    if (!force && now - lastRead < interval) return;
+    // Load once for stable layout, then skip polls while both cards are off screen.
+    if (!force && Number.isFinite(lastRead)) {
+      const { top, bottom } = root.getBoundingClientRect();
+      if (bottom <= 0 || top >= window.innerHeight) return;
+    }
     pending = true;
-    next = Date.now() + 15000;
+    lastRead = now;
     try {
       const data = await apiFetch("/api/v1/usage", { cache: "no-store", timeoutMs: 5000 });
       if (!data.ok || data.day?.hours?.length !== 24) throw new Error(data.error || "流量数据暂不可用");
@@ -268,14 +303,16 @@ export function mountUsage(root, actions) {
       if (!root.querySelector(".day-card")) {
         root.innerHTML =
           '<section class="panel panel-pad outlet-card"></section><section class="panel panel-pad day-card"></section>';
-        lastDay = lastEmpty = "";
+        lastDay = lastStatus = "";
       }
-      const empty = data.core ? "" : [data.mode, data.mock, data.coreError].join("|");
-      if (force || !empty || empty !== lastEmpty) {
+      const status = [data.mode, data.mock, data.coreError].join("|");
+      const changed = status !== lastStatus || !sameOutlets(data.core, lastCore);
+      if (force || changed) {
         const card = root.querySelector(".outlet-card");
         const summary = data.core ? breakdown(data.core) : null;
         replaceCard(card, outletView(data, summary), () => bindOutlets(card, summary, actions));
-        lastEmpty = empty;
+        lastStatus = status;
+        lastCore = data.core;
       }
       // WAN samples normally change only once a minute. Leave the hourly
       // bars mounted while fetching more frequent outlet updates.
@@ -286,7 +323,12 @@ export function mountUsage(root, actions) {
         replaceCard(card, dayView(data), () => bindDay(card));
         lastDay = sample;
       }
+      if (data.core && changed) interval = activeInterval;
+      else if (!data.mode && !data.core) interval = maxInterval;
+      else interval = Math.min(maxInterval, interval * 2);
     } catch (err) {
+      lastCore = undefined;
+      interval = Math.min(maxInterval, interval * 2);
       if (root.isConnected) {
         root.innerHTML = `<div class="panel panel-pad usage-failed" role="status">${esc(err.message)}<button class="btn btn-sm">重试</button></div>`;
         root.querySelector("button").onclick = () => root.refreshUsage(true);

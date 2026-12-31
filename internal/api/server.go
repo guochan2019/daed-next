@@ -899,6 +899,7 @@ func (s *Server) handleCoreCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCoreInstall(w http.ResponseWriter, r *http.Request) {
+	defer s.usage.resetCounters()
 	now := time.Now()
 	s.mu.RLock()
 	authEnabled := s.state.Auth.Enabled
@@ -947,6 +948,7 @@ func (s *Server) handleCoreInstall(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCoreAdmin(w http.ResponseWriter, r *http.Request) {
+	defer s.usage.resetCounters()
 	s.mu.RLock()
 	protected := s.state.Auth.Enabled
 	s.mu.RUnlock()
@@ -1233,6 +1235,7 @@ func (s *Server) handleSaveState(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 422, map[string]string{"error": err.Error()})
 			return
 		}
+		s.usage.resetCounters()
 		req.State.UsageMode = *req.UsageMode
 	}
 	s.saveCandidate(w, req.State, req.Apply, req.SwitchOutbound)
@@ -1414,6 +1417,7 @@ func (s *Server) saveCandidate(w http.ResponseWriter, state model.AppState, appl
 }
 
 func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
+	defer s.usage.resetCounters()
 	var req struct {
 		Action string `json:"action"`
 	}

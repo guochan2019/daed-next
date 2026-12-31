@@ -24,7 +24,17 @@ touch .gitmodules.d.mk control/kern/headers trace/kern/headers
 export GOEXPERIMENT="$(make -s print-goexperiment)"
 export CLANG="${CLANG:-clang}" STRIP="${STRIP:-llvm-strip}"
 "$CLANG" --version
-"$STRIP" --version
+# Ubuntu may only provide a version-suffixed LLVM tool. Let the upstream
+# Makefile select bpf2go's supported -no-strip mode if neither name exists.
+if ! command -v "$STRIP" >/dev/null 2>&1; then
+    tool=$("$CLANG" --print-prog-name=llvm-strip)
+    major=$("$CLANG" -dumpversion | cut -d. -f1)
+    if [ -x "$tool" ]; then
+        STRIP="$tool"
+    elif command -v "llvm-strip-$major" >/dev/null 2>&1; then
+        STRIP="llvm-strip-$major"
+    fi
+fi
 # The archive contains the actual modified code, upstream licenses and headers.
 # Rebuilding uses the pinned official archive with its offline Go module cache.
 mkdir "$tmp/rebuild"

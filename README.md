@@ -30,7 +30,7 @@ docker load -i daestudio-docker-amd64.tar.gz
 docker run -d --name daestudio --restart unless-stopped \
   --privileged --network host --ulimit memlock=-1:-1 \
   -v /sys/fs/bpf:/sys/fs/bpf -v daestudio-config:/etc/dae \
-  daestudio:v2.2.1-amd64
+  daestudio:v2.2.2-amd64
 ```
 
 容器使用宿主网络并有权修改宿主机的网络规则。请先停止同机其他 dae 实例。面板默认监听宿主机 `127.0.0.1:2023`，可通过 SSH 端口转发访问。升级时重新加载镜像并用原配置卷重建容器。删除容器用 `docker rm -f daestudio`，确认丢弃全部配置后再执行 `docker volume rm daestudio-config`。
@@ -48,7 +48,7 @@ docker run -d --name daestudio --restart unless-stopped \
 旧版本缺少本地脚本，或已经单独卸掉面板时，可下载固定版本脚本执行彻底卸载：
 
 ```sh
-f="$(mktemp)" && curl -fL https://github.com/skylink9119/DaeStudio/releases/download/v2.2.1/uninstall.sh -o "$f" && sh "$f" purge --yes
+f="$(mktemp)" && curl -fL https://github.com/skylink9119/DaeStudio/releases/download/v2.2.2/uninstall.sh -o "$f" && sh "$f" purge --yes
 ```
 
 
@@ -151,6 +151,10 @@ v2.2.0 减少了大订阅生成配置、校验策略组和轮询连接时的重�
 3. 在「概览」停止并重新启动 dae，期间连接会短暂中断。热重载无法更改监听配置。切换模式或关闭统计后同样需要重启。
 
 出口按 dae 进程累计，热重载保留计数，重启后重新开始。失败数来自出口错误计数。代理按有效负载计量，内核直连按可观测链路字节估算，部分首包及非 TCP/UDP 流量可能未计入。出口汇总与 WAN 总量的时间范围和计量方式不同。仅在直连观察器正常挂载时显示整体代理和直连占比。
+
+v2.2.2 开始，相同来源的多个页面共享 2 秒内的成功查询。运行分析有变化时约每 15 秒读取一次，出口不变或读取失败时逐步延长到 30 秒和 60 秒。隐藏标签页、切换页面或两张卡片全部滚出屏幕后暂停自动读取。关闭浏览器不影响 dae 计数。托管的「仅用户态转发」模式确认为直连观察器关闭后，最多 5 分钟复用该状态。计数起点、模式或令牌发生变化会重新检查。健康状态异常不会缓存。
+
+**可选精简内核** 适合只用面板查看出口汇总的设备。[发布页](https://github.com/skylink9119/DaeStudio/releases/tag/v2.2.2) 提供 x86_64 和 ARM64 的独立归档，文件名含 `usage-core`。它是基于 dae v2.1.3 的 DaeStudio 修改版，需单独安装。使用面板托管的统计接口时，停用 API 的逐连接和 DNS 历史、日志与事件缓冲、路由追踪匹配器及内存和速率历史采样，仅提供两项经鉴权的出口统计读取。出口卡片底部显示「精简出口统计」。常规日志、面板的 WAN 采样和分流模拟仍可使用。使用其他原生 API 功能的设备请保留官方内核。标准离线包和容器仍内置官方版本。详见[安装、回退及构建说明](deploy/usage-core/README.md)。
 
 已有独立配置的本机 dae API 时，可为面板进程设置 `DAESTUDIO_DAE_ADDR` 和 `DAESTUDIO_DAE_TOKEN`。地址仅限带端口的数字回环地址。此选项只指定统计读取来源，需自行维护 dae 监听配置。
 

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"log"
 	"net/http"
@@ -22,6 +23,27 @@ type usageMonitor struct {
 	boot   string
 	source atomic.Value
 	coreMu sync.Mutex
+	read   *usageRead
+	relay  relayHint
+}
+
+// Only queries for the same listener, credentials and mode can be joined.
+// A completed response is released promptly, even when no page polls again.
+type usageKey struct {
+	mode, addr  string
+	credentials [sha256.Size]byte
+}
+type usageRead struct {
+	key     usageKey
+	done    chan struct{}
+	core    *daemon.CoreUsage
+	failure string
+	until   time.Time
+}
+type relayHint struct {
+	key   usageKey
+	since string
+	until time.Time
 }
 type usageResponse struct {
 	OK        bool              `json:"ok"`
@@ -125,11 +147,6 @@ func (s *Server) readUsageCore(ctx context.Context, out *usageResponse) {
 	if out.Mode == "" {
 		return
 	}
-	if !s.usage.coreMu.TryLock() {
-		out.CoreError = "正在读取出口统计，请稍后刷新"
-		return
-	}
-	defer s.usage.coreMu.Unlock()
 	var token string
 	if addr != "" {
 		token = os.Getenv("DAESTUDIO_DAE_TOKEN")
@@ -142,12 +159,72 @@ func (s *Server) readUsageCore(ctx context.Context, out *usageResponse) {
 			return
 		}
 	}
-	core, err := daemon.ReadCoreUsage(ctx, addr, token)
-	if err != nil {
-		out.CoreError = err.Error()
-		return
+	out.Core, out.CoreError = s.usage.readCounters(ctx, out.Mode, addr, token)
+}
+
+func (m *usageMonitor) readCounters(ctx context.Context, mode, addr, token string) (*daemon.CoreUsage, string) {
+	key := usageKey{mode, addr, sha256.Sum256([]byte(token))}
+	m.coreMu.Lock()
+	now := time.Now()
+	if r := m.read; r != nil && r.key == key && (r.until.IsZero() || now.Before(r.until)) {
+		m.coreMu.Unlock()
+		select {
+		case <-r.done:
+			return r.core, r.failure
+		case <-ctx.Done():
+			return nil, "已取消出口统计查询"
+		}
 	}
-	out.Core = &core
+	r := &usageRead{key: key, done: make(chan struct{})}
+	m.read = r
+	hint := m.relay
+	if mode != "relay" || hint.key != key || !now.Before(hint.until) {
+		hint = relayHint{}
+	}
+	m.coreMu.Unlock()
+
+	// The HTTP transport imposes its own two-second deadline. One departing
+	// tab must not cancel a read shared by other authenticated viewers.
+	core, err := daemon.ReadCoreUsageForRelay(context.WithoutCancel(ctx), addr, token, hint.since)
+	if err != nil {
+		r.failure = err.Error()
+	} else {
+		r.core = &core
+	}
+	m.coreMu.Lock()
+	defer m.coreMu.Unlock()
+	close(r.done)
+	if m.read != r {
+		return r.core, r.failure
+	}
+	// Never reuse an enabled/unknown observer. Recheck disabled state on
+	// epoch change or expiry, without extending the deadline on a hit.
+	if mode != "relay" || err != nil || core.DirectStatus != "disabled" {
+		m.relay = relayHint{}
+	} else if core.Since != hint.since {
+		m.relay = relayHint{key, core.Since, now.Add(5 * time.Minute)}
+	}
+	if err != nil || core.DirectStatus == "unavailable" || core.DirectStatus == "partial" {
+		m.read = nil
+	} else {
+		const window = 2 * time.Second
+		r.until = time.Now().Add(window)
+		time.AfterFunc(window, func() {
+			m.coreMu.Lock()
+			if m.read == r {
+				m.read = nil
+			}
+			m.coreMu.Unlock()
+		})
+	}
+	return r.core, r.failure
+}
+
+func (m *usageMonitor) resetCounters() {
+	m.coreMu.Lock()
+	m.read = nil
+	m.relay = relayHint{}
+	m.coreMu.Unlock()
 }
 
 func previewUsage(now time.Time) usageResponse {

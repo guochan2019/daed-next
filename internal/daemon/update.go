@@ -153,6 +153,24 @@ func resolveCoreViaMirrorConsensus(ctx context.Context, assetName string) (tag s
 	return tagByHash[agreedHash], agreedHash, nil
 }
 
+// The separate counters build is an explicit local upload. Keep online
+// releases restricted to official stable tags and compare against its base.
+const usageCoreVersion = "v2.1.3-daestudio.1"
+
+func coreBaseVersion(version string) string {
+	if version == usageCoreVersion {
+		return "v2.1.3"
+	}
+	return version
+}
+
+func validCoreInstall(version, expected string, online bool) bool {
+	if !online && expected == "" && version == usageCoreVersion {
+		return true
+	}
+	return stableCoreVersion.MatchString(version) && (!online && expected == "" || version == expected)
+}
+
 func (m *Manager) CheckCore(ctx context.Context) (CoreRelease, error) {
 	targetBin, found := m.targetInstallDaeBin()
 	current := "未安装"
@@ -258,7 +276,7 @@ func (m *Manager) CheckCore(ctx context.Context) (CoreRelease, error) {
 	}
 	if !found {
 		result.Available = true
-	} else if stableCoreVersion.MatchString(current) && stableCoreVersion.MatchString(latestTag) {
+	} else if current = coreBaseVersion(current); stableCoreVersion.MatchString(current) && stableCoreVersion.MatchString(latestTag) {
 		var a, b [3]int
 		fmt.Sscanf(current, "v%d.%d.%d", &a[0], &a[1], &a[2])
 		fmt.Sscanf(latestTag, "v%d.%d.%d", &b[0], &b[1], &b[2])
@@ -364,7 +382,7 @@ func (m *Manager) publishCore(ctx context.Context, release CoreRelease, targetBi
 	out, err := runCommand(8*time.Second, candidate, "--version")
 	var installedVersion string
 	fmt.Sscanf(string(out), "dae version %s", &installedVersion)
-	if err != nil || !stableCoreVersion.MatchString(installedVersion) || (stableCoreVersion.MatchString(release.Latest) && installedVersion != release.Latest) {
+	if err != nil || !validCoreInstall(installedVersion, release.Latest, online) {
 		return fmt.Errorf("下载的内核无法运行或版本不符 (%s)", installedVersion)
 	}
 

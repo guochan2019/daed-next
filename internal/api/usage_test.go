@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -134,5 +135,98 @@ func TestUsageExternalReadOnly(t *testing.T) {
 	preview := previewUsage(time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC))
 	if preview.Day.Hours[1].Known || !preview.Day.Hours[0].Known {
 		t.Fatal("wrong midnight sample")
+	}
+}
+
+func TestSharedUsageRead(t *testing.T) {
+	var m usageMonitor
+	var reads, checks atomic.Int32
+	var restart, fail atomic.Bool
+	started, release := make(chan struct{}), make(chan struct{})
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/runtime/direct-stats" {
+			checks.Add(1)
+			io.WriteString(w, "{\"enabled\":false}")
+			return
+		}
+		if reads.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		if fail.Load() {
+			w.WriteHeader(503)
+			return
+		}
+		since := "2026-12-01T12:00:00Z"
+		if restart.Load() {
+			since = "2026-12-02T12:00:00Z"
+		}
+		io.WriteString(w, "{\"counter_since\":\""+since+"\",\"outbounds\":[]}")
+	}))
+	defer h.Close()
+	read := func(mode, token string) string {
+		u, e := m.readCounters(context.Background(), mode, h.Listener.Addr().String(), token)
+		if e != "" {
+			return e
+		}
+		return u.DirectStatus
+	}
+	first := make(chan string, 1)
+	go func() { first <- read("relay", "a") }()
+	<-started
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, msg := m.readCounters(cancelCtx, "relay", h.Listener.Addr().String(), "a")
+	other := make(chan string, 10)
+	for range 10 {
+		go func() { other <- read("relay", "a") }()
+	}
+	close(release)
+	if msg == "" || <-first != "disabled" {
+		t.Fatal("cancellation interrupted the first tab")
+	}
+	for range 10 {
+		if <-other != "disabled" {
+			t.Fatal("missing shared result")
+		}
+	}
+	if reads.Load() != 1 || checks.Load() != 1 {
+		t.Fatal("duplicate query", reads.Load(), checks.Load())
+	}
+	advance := func() { m.coreMu.Lock(); m.read.until = time.Now().Add(-time.Second); m.coreMu.Unlock() }
+	advance()
+	if read("relay", "a") != "disabled" || checks.Load() != 1 || reads.Load() != 2 {
+		t.Fatal("missed relay hint")
+	}
+	restart.Store(true)
+	advance()
+	if read("relay", "a") != "disabled" || checks.Load() != 2 {
+		t.Fatal("ignored restart")
+	}
+	advance()
+	m.coreMu.Lock()
+	m.relay.until = time.Now().Add(-time.Second)
+	m.coreMu.Unlock()
+	if read("relay", "a") != "disabled" || checks.Load() != 3 {
+		t.Fatal("did not recheck expired hint")
+	}
+	if read("relay", "b") != "disabled" || checks.Load() != 4 {
+		t.Fatal("credential change not respected")
+	}
+	if read("full", "b") != "disabled" || checks.Load() != 5 {
+		t.Fatal("mode change not respected")
+	}
+	advance()
+	if read("full", "b") != "disabled" || checks.Load() != 6 {
+		t.Fatal("full mode cached observer health")
+	}
+	m.resetCounters()
+	fail.Store(true)
+	if read("full", "b") == "disabled" {
+		t.Fatal("served stale success")
+	}
+	fail.Store(false)
+	if read("full", "b") != "disabled" || checks.Load() != 7 {
+		t.Fatal("failure was cached")
 	}
 }
