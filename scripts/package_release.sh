@@ -10,3 +10,8 @@ rm -f "$DIST_DIR"/luci-app-daed-next_*.ipk "$DIST_DIR"/daed-next_*.deb "$DIST_DI
 python3 "$ROOT_DIR/scripts/build_packages.py"
 
 ls -lh "$DIST_DIR"/*.ipk "$DIST_DIR"/*.run "$DIST_DIR"/*.deb "$DIST_DIR"/*.tar.gz
+
+# Standalone opt-in cores. Never substitute them in official installers or images.
+if [ "${GITHUB_ACTIONS:-}" = true ] || [ "${BUILD_USAGE_CORE:-}" = 1 ]; then
+    sh "$ROOT_DIR/deploy/usage-core/build.sh" "$DIST_DIR"
+fi
