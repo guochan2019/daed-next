@@ -29,6 +29,7 @@ type ClientMeta struct {
 
 // AppState represents the complete persisted configuration & runtime metadata of daed-next.
 type AppState struct {
+	UsageMode          string         `json:"usageMode,omitempty"`
 	IPv6Proxy          bool           `json:"ipv6Proxy"`
 	IPv6Mode           string         `json:"ipv6Mode,omitempty"`
 	DirectWithoutNodes bool           `json:"directWithoutNodes,omitempty"`
@@ -226,8 +227,9 @@ type Snapshot struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
 	CreatedAt string `json:"createdAt"`
-	ConfigDAE string `json:"configDae"`
+	ConfigDAE string `json:"configDae,omitempty"`
 	StateJSON string `json:"stateJson,omitempty"`
+	packed    string // immutable in-memory copy of large snapshots, never accepted from JSON
 }
 
 // Clone returns a deep copy of AppState so concurrent readers and writers never share slice backing arrays.

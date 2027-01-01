@@ -18,14 +18,15 @@ const replies = {
   rulesets: { ok: true, ruleSets: [], files: [] },
   connectivity: { targets: [] },
   stats: {},
+  usage: {ok:true, mode:"preview", mock:true, day:{date:"2026-12-31",hour:0,known:false,hours:Array(24).fill({known:false,download:0,upload:0})}},
 };
 let browser;
 before(async () => { browser = await chromium.launch({ channel: "chrome" }); });
 after(async () => browser?.close());
 
-async function panel(t, overrides = {}) {
+async function panel(t, overrides = {}, extra = {}) {
   const page = await browser.newPage({ serviceWorkers: "block" });
-  const bootstrap = { state: { ...state, ...overrides }, stats: { mockMode: true } };
+  const bootstrap = { state: { ...state, ...overrides }, stats: { mockMode: true }, ...extra };
   t.after(() => page.close());
   page.setDefaultTimeout(5000);
   const errors = [];
@@ -311,4 +312,458 @@ test("mobile routing keeps long expressions and all controls within the panel in
       });
     }), "routing overflow at " + width);
   }
+});
+
+test("DNS rule form edits, orders and deletes local rules without applying the draft", async t => {
+  const upstreams = ["local", "backup"].map(tag => ({tag, url: "udp://192.0.2.1:53"}));
+  const dns = {upstreams, requestRules: [{id:"first", enabled:true, expr:"qname(geosite:cn)", target:"local"}]};
+  const page = await panel(t, { dns });
+  const saves = await recordSaves(page);
+  await page.click('[data-tab="system"]');
+  await page.fill("#dns-bind", "127.0.0.1:5353");
+  await page.click('[data-dns-add="request"]');
+  await page.fill("#dns-rule-expr", "qname(test) -> backup");
+  await page.click("#dns-rule-save");
+  assert.ok(await page.isVisible("#dns-rule-expr:invalid"));
+  await page.fill("#dns-rule-expr", "qname(suffix:example.test)");
+  await page.selectOption("#dns-rule-target", "reject");
+  await page.fill("#dns-rule-comment", "测试例外");
+  await page.click("#dns-rule-save");
+  await page.click('[data-dns-rows="request"] [data-dns-up="1"]');
+  await page.click('[data-dreq-tog="0"] + .toggle-slider');
+  await page.click('[data-dns-add="response"]');
+  await page.fill("#dns-rule-expr", "upstream(local)");
+  await page.selectOption("#dns-rule-target","accept");
+  await page.click("#dns-rule-save");
+  await page.selectOption("#dns-resp-fb", "backup");
+  await page.click('[data-dns-rows="request"] [data-dns-edit="0"]');
+  await page.fill("#dns-rule-expr","qname(canceled)");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.inputValue("#dns-bind"), "127.0.0.1:5353");
+  await page.click('[data-dns-rows="request"] [data-dns-edit="1"]');
+  await page.click("#dns-rule-remove");
+  await page.click("#dns-rule-confirm");
+  await page.click("#dns-m-dsl");
+  const text = await page.inputValue("#dns-raw-txt");
+  assert.match(text, /# 测试例外\s+# \[Disabled\] qname\(suffix:example\.test\) -> reject/);
+  assert.doesNotMatch(text, /canceled|geosite:cn/);
+  assert.match(text, /upstream\(local\) -> accept\s+fallback: backup/);
+  assert.equal(saves.length,0);
+});
+
+test("routing editor rejects empty conditions instead of silently dropping them", async t => {
+  const page = await panel(t);
+  await page.click('[data-tab="rules"]');
+  await page.click("#rt-add");
+  await page.click("#m-r-addc");
+  await page.fill('[data-c-v="1"]', "  ");
+  await page.click("#m-s");
+  assert.ok(await page.isVisible('[data-c-v="1"]:invalid'));
+  await page.fill('[data-c-v="1"]', "443");
+  await page.click("#m-s");
+  assert.match(await page.textContent(".rule-expression"), /dport\(443\)/);
+});
+
+test("subscription refresh preserves a focused group rename, caret and later save", async t => {
+  const page = await panel(t, { routing: { ...state.routing, fallback: "proxy" } });
+  const saves = await recordSaves(page);
+  await page.click('[data-tab="proxies"]');
+  await delayedClick(page, "[data-sub-sync]", "subscriptions/parse", async () => {
+    await page.click('[data-tab="groups"]');
+    await page.fill("#g-name", "renamed");
+    await page.locator("#g-name").evaluate(input => input.setSelectionRange(2, 4));
+  }, { ok: true, addedCount: 1, state: { ...state, revision: "2" } });
+  assert.ok(await page.isVisible("#g-name:focus"));
+  assert.equal(await page.inputValue("#g-name"), "renamed");
+  assert.deepEqual(await page.locator("#g-name").evaluate(el => [el.selectionStart, el.selectionEnd]), [2, 4]);
+  await page.keyboard.press("Control+s");
+  await page.locator('#apply-status[data-phase="success"]').waitFor();
+  assert.equal(saves[0].groups[0].name, "renamed");
+  assert.equal(saves[0].routing.fallback, "renamed");
+  assert.equal(saves[0].revision, "2");
+});
+
+test("invalid intermediate group names cannot strand routing DSL references", async t => {
+  const routing = { ...state.routing, mode: "dsl", rawDsl: "domain(example.test) -> proxy\nfallback: proxy" };
+  const page = await panel(t, { routing });
+  const saves = await recordSaves(page);
+  await page.click('[data-tab="groups"]');
+  for (const invalid of ["AI Group", "1bad", "-bad", "中", "a.b"]) {
+    await page.fill("#g-name", invalid);
+    await page.click("#g-desc");
+    assert.equal(await page.textContent(".group-nav-item.active .mono"), "proxy");
+    await page.click("#btn-save-apply");
+    assert.ok(await page.isVisible("#g-name:invalid:focus"));
+  }
+  assert.equal(saves.length, 0);
+  await page.fill("#g-name", "AI_Group-1");
+  await page.click('[data-tab="rules"]');
+  assert.equal(await page.inputValue("#rt-dsl-area"), "domain(example.test) -> AI_Group-1\nfallback: AI_Group-1");
+});
+
+test("removing a subscription keeps ID and legacy tag constraints until explicitly removed", async t => {
+  const groups = [{ ...state.groups[0], filter: { subIds: ["s"], subTags: ["test"] } }];
+  const nodes = [...state.nodes, { ...state.nodes[0], id: "other", tag: "other", name: "Other", subId: "" }];
+  const page = await panel(t, { groups, nodes });
+  assert.equal(await page.locator('[data-pick-id="other"]').count(), 0);
+  await page.click('[data-tab="proxies"]');
+  await page.click("[data-sub-del]");
+  await page.click('[data-tab="overview"]');
+  assert.equal(await page.locator("[data-pick-id]").count(), 0);
+  await page.click('[data-tab="groups"]');
+  await page.click('[data-g-remove-filter="subIds"]');
+  assert.match(await page.textContent("#group-matches"), /0 个节点/);
+  await page.click('[data-g-remove-filter="subTags"]');
+  assert.match(await page.textContent("#group-matches"), /1 个节点/);
+});
+
+test("a removed manual selection remains restricted and an inactive pin never falls back to another node", async t => {
+  const groups = [
+    { ...state.groups[0], filter: { manualNodeTags: ["demo"] } },
+    { ...state.groups[0], name: "pinned", policy: "fixed", pinnedNodeId: "n", pinnedNodeTag: "demo" }
+  ];
+  const nodes = [...state.nodes, { ...state.nodes[0], id: "other", tag: "other", name: "Other" }];
+  const page = await panel(t, { groups, nodes });
+  await page.click('[data-tab="proxies"]');
+  await page.click('[data-nd-del="n"]');
+  await page.click('[data-tab="overview"]');
+  assert.equal(await page.locator('[data-fold-group="proxy"] [data-pick-id]').count(), 0);
+  assert.match(await page.textContent('[data-fold-group="pinned"] .outbound-current'), /固定节点不可用/);
+  assert.equal(await page.getAttribute('[data-fold-group="pinned"] [data-pick-id="other"]', "aria-pressed"), "false");
+  await page.click('[data-tab="groups"]');
+  await page.click('[data-g-remove-filter="manualNodeTags"]');
+  assert.match(await page.textContent("#group-matches"), /1 个节点/);
+  await page.click('[data-g-nav="1"]');
+  assert.equal(await page.inputValue("#g-pol"), "fixed");
+  assert.equal(await page.textContent("#group-preview"), "filter: name(regex: '^$')");
+  await page.selectOption("#g-pol", "min_moving_avg");
+  assert.match(await page.textContent("#group-matches"), /1 个节点/);
+});
+
+test("explicit pin identity survives disabling a node and ambiguous legacy tags never select arbitrarily", async t => {
+  const groups = [
+    { ...state.groups[0], policy: "fixed", pinnedNodeId: "n", pinnedNodeTag: "demo" },
+    { ...state.groups[0], name: "legacy", policy: "fixed", pinnedNodeTag: "demo" },
+    { ...state.groups[0], name: "position", policy: "fixed", fixedIndex: 1 }
+  ];
+  const nodes = [...state.nodes, { ...state.nodes[0], id: "other", name: "Other" }];
+  const page = await panel(t, { groups, nodes });
+  const selected = group => page.locator('[data-fold-group="' + group + '"] [data-pick-id][aria-pressed="true"]');
+  assert.equal(await selected("legacy").count(), 0);
+  assert.equal(await selected("position").getAttribute("data-pick-id"), "other");
+  assert.equal(await selected("proxy").getAttribute("data-pick-id"), "n");
+  for (const enabled of [false, true]) {
+    await page.click('[data-tab="proxies"]');
+    await page.click('[data-nd-tog="n"] + .toggle-slider');
+    await page.click('[data-tab="overview"]');
+    if (enabled) assert.equal(await selected("proxy").getAttribute("data-pick-id"), "n");
+    else assert.equal(await selected("proxy").count(), 0);
+  }
+});
+
+test("converting a pinned group to raw mode keeps its underlying candidate filter", async t => {
+  const groups = [{ ...state.groups[0], policy: "fixed", pinnedNodeId: "n", filter: { subIds: ["s"] } }];
+  const nodes = [
+    ...state.nodes,
+    { ...state.nodes[0], id: "b", tag: "backup", name: "Backup" },
+    { ...state.nodes[0], id: "m", tag: "manual", name: "Manual", subId: "" },
+  ];
+  const page = await panel(t, { groups, nodes });
+  await page.click('[data-tab="groups"]');
+  await page.click("#g-mode-raw");
+  assert.equal(await page.inputValue("#g-raw"), "filter: name(demo, backup)");
+  assert.equal(await page.textContent("#group-preview"), "filter: name(demo)");
+  await page.selectOption("#g-pol", "min_moving_avg");
+  assert.equal(await page.textContent("#group-preview"), "filter: name(demo, backup)");
+});
+
+test("a failed config preview never offers stale generated text for applying and allows retry", async t => {
+  const page = await panel(t);
+  await page.click('[data-tab="system"]');
+  await page.click('[data-sys-tab="configfile"]');
+  await page.waitForSelector("#cfg-raw-editor");
+  await page.click('[data-sys-tab="netdns"]');
+  await page.fill("#dns-bind","127.0.0.1:5353");
+  const url = origin + "/api/v1/config/render";
+  await page.route(url, route => route.fulfill({ status: 500, json: { error: "未能生成配置" } }), { times: 1 });
+  await page.click('[data-sys-tab="configfile"]');
+  await page.waitForSelector("#cfg-retry");
+  assert.equal(await page.locator("#cfg-raw-editor, #cfg-btn-apply-raw").count(), 0);
+  await page.click("#cfg-retry");
+  await page.waitForSelector("#cfg-raw-editor");
+  let prompt;
+  page.once("dialog", dialog => { prompt = dialog.message(); return dialog.dismiss(); });
+  await page.click("#cfg-btn-snap");
+  assert.match(prompt, /不含本页的草稿/);
+  await page.click('[data-sys-tab="netdns"]');
+  assert.equal(await page.inputValue("#dns-bind"),"127.0.0.1:5353");
+});
+
+test("narrow screens keep rule fields, delete actions, and snapshots within reach", async t => {
+  const groups = [...state.groups, { ...state.groups[0], name: "secondary_".repeat(6) }];
+  const routing = { ...state.routing, fallback:"proxy" };
+  const snapshots = [{ id:"s1", name: "backup_".repeat(10), createdAt: "2026-12-01T00:00:00Z" }];
+  const page = await panel(t, {groups,routing,snapshots});
+  await page.setViewportSize({width:320, height:680});
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const tab = async id => {
+    await page.click("#btn-mobile-menu");
+    await page.click(`[data-tab="${id}"]`);
+  };
+  const fits = selector => page.locator(selector).evaluateAll(items =>
+    items.length && items.every(el => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth + 1));
+  await tab("rules");
+  await page.click("#rt-add");
+  await page.click("#m-r-addc");
+  assert.ok(await fits("#modal-body, #modal-footer, .rule-condition"));
+  assert.ok((await page.locator('[data-c-v="1"]').boundingBox()).width > 180);
+  await page.keyboard.press("Escape");
+  await tab("groups");
+  await page.click("#g-del");
+  assert.ok(await fits("#modal-body, #modal-footer, .group-migrations"));
+  await page.click("#m-del-cancel");
+  await tab("system");
+  await page.click('[data-sys-tab="configfile"]');
+  await page.waitForSelector("[data-snap-rev]");
+  assert.ok(await fits(".table-wrap, .snapshots-table"));
+});
+
+test("recent traffic can be replayed against saved and draft rules without applying either", async t => {
+  const page = await panel(t);
+  const saves = await recordSaves(page);
+  const traces = [];
+  await page.route(origin + "/api/v1/clients", route => route.fulfill({json:{
+    ok:true, clients:[{ip:"192.168.1.9",hostname:"Desktop",recentConns:[{
+      sourcePort:52103,target:"docs.example.test:443",targetIP:"192.0.2.2",network:"tcp4",outbound:"proxy"
+    }]}]
+  }}));
+  await page.route(origin + "/api/v1/routing/trace", route => {
+    traces.push(route.request().postDataJSON());
+    return route.fulfill({json:{ok:true,trace:{outbound:"direct",rows:[
+      {result:"matched",line:23,expression:"domain(suffix:example.test) -> direct",outbound:"direct"}
+    ]}}});
+  });
+  await page.click('[data-tab="analysis"]');
+  await page.click('[data-window="15"]');
+  await page.click("[data-replay]");
+  assert.equal(await page.inputValue('[name="sourcePort"]'),"52103");
+  assert.equal(await page.inputValue('[name="destination"]'),"192.0.2.2");
+  await page.click('[form="route-eval"]');
+  await page.waitForSelector(".trace-row");
+  assert.equal(traces[0].input.domain,"docs.example.test");
+  assert.equal(traces[0].revision,state.revision);
+  assert.equal(traces[0].state,undefined);
+  await page.fill('[name="domain"]',"other.test");
+  assert.equal(await page.locator(".trace-row").count(),0);
+  await page.click("#modal-close");
+  await page.click('[data-tab="rules"]');
+  await page.click("#rt-dsl");
+  await page.fill("#rt-dsl-area","fallback: block");
+  await page.click("#rt-trace");
+  await page.fill('[name="domain"]',"draft.test");
+  await page.click('[form="route-eval"]');
+  await page.waitForSelector(".trace-row");
+  assert.equal(traces[1].state.routing.rawDsl,"fallback: block");
+  assert.equal(traces[1].state.auth,undefined);
+  assert.equal(saves.length,0);
+});
+
+test("health advice is opt-in and a measured healthy pick uses the existing pinned selection", async t=>{
+  const page=await panel(t);
+  const saves=await recordSaves(page);
+  await page.route(origin + "/api/v1/nodes/probe", route=>route.fulfill({json:{
+    results:[{id:"n",alive:true,status:"ok",latencyMs:24,method:"http",checkedAt:new Date().toISOString()}]
+  }}));
+  await page.click("[data-insights]");
+  assert.equal(await page.locator("[data-rank-pick]").count(),0);
+  await page.click("#rank-probe");
+  await page.waitForSelector("[data-rank-pick]");
+  assert.equal(saves.length,0);
+  await page.click("[data-rank-pick]");
+  await page.waitForSelector('[data-pick-id="n"][aria-pressed="true"]');
+  assert.equal(saves[0].groups[0].pinnedNodeId,"n");
+});
+
+test("DNS tools remain offline in preview",async t=>{
+  const page=await panel(t);
+  await page.click('[data-tab="system"]');
+  await page.click("#dns-query");
+  assert.equal(await page.locator('[form="dns-lookup"]').isDisabled(),true);
+});
+
+test("diagnostic DNS records lead to a populated trace and can be cleared", async t => {
+  const page = await panel(t, {}, {stats:{mockMode:false, running:true}});
+  await page.route(origin + "/api/v1/dns/query", route => {
+    const request = route.request().postDataJSON();
+    return route.fulfill({json:{...request,ok:true,answers:["2001:db8::2"],elapsedMs:15}});
+  });
+  await page.click('[data-tab="system"]');
+  await page.click("#dns-query");
+  await page.fill('[name="domain"]',"docs.example.test");
+  await page.selectOption('[name="type"]',"AAAA");
+  await page.click('[form="dns-lookup"]');
+  await page.click("[data-dns-to-trace]");
+  assert.equal(await page.inputValue('[name="domain"]'), "docs.example.test");
+  assert.equal(await page.inputValue('[name="destination"]'), "2001:db8::2");
+  await page.click("#modal-close");
+  await page.click("#dns-query");
+  await page.click("#dns-history-clear");
+  assert.equal(await page.locator("#dns-results .trace-row").count(),0);
+});
+
+test("optional Honk summary is fetched on demand with missing data distinct from zero", async t => {
+  const page = await panel(t, {}, {honkAvailable:true});
+  let reads = 0;
+  await page.route(origin + "/api/v1/clients", route => route.fulfill({json:{ok:true,clients:[]}}));
+  await page.route(origin + "/api/v1/honk/summary", route => {
+    reads++;
+    return route.fulfill({json:{ok:true,summary:{version:"dev",runtime:{
+      lifecycle:{state:"running"},process:{cpu_percent:null},traffic:{connections:{total:0},rates:{}}
+    },groups:[{name:"<test>",policy:{kind:"score"},member_count:6}],missing:["内存"]}}});
+  });
+  await page.click('[data-tab="analysis"]');
+  assert.equal(reads,0);
+  await page.click("#honk-status button");
+  await page.waitForSelector("#honk-status summary");
+  assert.equal(reads,1);
+  assert.match(await page.innerText("#honk-status"),/CPU\s*—/);
+  await page.click("#honk-status summary");
+  assert.match(await page.innerText("#honk-status"),/<test>/);
+});
+
+test("usage charts show real group counters, missing hours and keep selection after reordering", async t => {
+  const page = await panel(t);
+  const usage = {ok:true,source:"pppoe-wan",mode:"full",day:{
+    date:"2026-12-31",known:true,partial:false,hour:10,upload:25,download:75,yesterdayAtTime:80,
+    hours:Array.from({length:24},(_,i)=>({known:i<10,upload:i===5?25:0,download:i===5?75:0}))
+  },core:{since:"2026-12-01T12:00:00Z",directStatus:"active",outbounds:[
+    {name:"direct",upload:0,download:47,failures:0},
+    {name:"<edge>",upload:3,download:50,failures:4}
+  ]}};
+  await page.route(origin+"/api/v1/usage", r=>r.fulfill({json:usage}));
+  await page.route(origin+"/api/v1/clients", r=>r.fulfill({json:{ok:true,clients:[]}}));
+  await page.click('[data-tab="analysis"]');
+  await page.waitForSelector(".usage-row");
+  assert.equal(await page.locator(".usage-bar").count(),24);
+  assert.match(await page.innerText(".usage-legend"),/<edge>\s*4 次失败/);
+  assert.match(await page.innerText(".usage-summary"),/代理 53% · 直连 47%/);
+  assert.match(await page.innerText(".usage-totals"),/\+25.0%/);
+  await page.locator('[data-hour="5"]').click();
+  assert.match(await page.innerText(".usage-key"),/05:00.*下载 75 B.*上传 25 B/);
+  await page.locator(".usage-row").first().click();
+  usage.core.outbounds[0].download=800;
+  usage.core.directStatus="partial";
+  await page.locator("#usage-panels").evaluate(el=>el.refreshUsage(true));
+  assert.match(await page.innerText(".usage-ring"),/<edge>/);
+  assert.match(await page.innerText(".usage-key"),/05:00/);
+  await page.mouse.move(0,0);
+  await page.locator(".usage-row").last().click();
+  assert.match(await page.innerText(".usage-summary"),/不完整/);
+  await page.locator('[data-hour="15"]').click();
+  assert.match(await page.innerText(".usage-key"),/尚未到达/);
+});
+
+test("downstream keeps the upstream usage-mode entry hidden", async t => {
+  const page = await panel(t, {}, {stats:{mockMode:false,coreInstalled:true,running:true}});
+  await page.route(origin+"/api/v1/usage", r=>r.fulfill({json:{...replies.usage,mock:false,mode:""}}));
+  await page.route(origin+"/api/v1/clients", r=>r.fulfill({json:{ok:true,clients:[]}}));
+  await page.click('[data-tab="analysis"]');
+  assert.equal(await page.locator("[data-usage-settings]").count(), 0);
+});
+
+// Drive the same refresh hook as the 2.5 s telemetry loop, without real-time sleeps.
+async function usagePolling(t) {
+  const page = await panel(t);
+  const reply = {
+    ...replies.usage, mock: false, mode: "relay",
+    core: { since: "2026-12-01T12:00:00Z", directStatus: "disabled",
+      outbounds: [{ name: "proxy", upload: 10, download: 30, failures: 0 }] }
+  };
+  let requests = 0;
+  await page.route(origin + "/api/v1/clients", route => route.fulfill({ json: { ok: true, clients: [] } }));
+  await page.route(origin + "/api/v1/usage", route => {
+    requests++;
+    return route.fulfill({ json: reply });
+  });
+  await page.evaluate(() => {
+    window.pollTime = 0;
+    performance.now = () => window.pollTime;
+  });
+  await page.click('[data-tab="analysis"]');
+  await page.waitForSelector(".usage-row");
+  const advance = async seconds => {
+    await page.locator("#usage-panels").evaluate(async (el, secs) => {
+      for (let i = 0; i < secs; i += 2.5) {
+        window.pollTime += 2500;
+        await el.refreshUsage();
+      }
+    }, seconds);
+    return requests;
+  };
+  return { page, reply, advance, requests: () => requests };
+}
+
+test("idle outlets keep the selected row mounted and resume quickly when WAN traffic returns", async t => {
+  const { page, reply, advance } = await usagePolling(t);
+  const row = await page.locator(".usage-row").elementHandle();
+  await row.click();
+  assert.equal(await advance(15), 2);
+  assert.equal(await advance(27.5), 2);
+  assert.equal(await advance(2.5), 3);
+  assert.equal(await advance(57.5), 3);
+  assert.equal(await advance(2.5), 4);
+  // At steady state ten idle minutes need ten requests instead of forty.
+  assert.equal(await advance(600), 14);
+  assert.ok(await row.evaluate(el => el.isConnected && el.getAttribute("aria-pressed") === "true"));
+  await page.evaluate(async () => { (await import("/js/store.js")).store.stats.downloadBps = 1200; });
+  reply.core.outbounds[0].download++;
+  assert.equal(await advance(15), 15);
+  reply.core.outbounds[0].failures++;
+  assert.equal(await advance(15), 16);
+  assert.match(await page.innerText(".usage-legend"), /1 次失败/);
+  reply.core.combined = true;
+  assert.equal(await advance(15), 17);
+  assert.match(await page.innerText(".outlet-card"), /精简出口统计/);
+  reply.core.directStatus = "partial";
+  reply.core.since = "2026-12-02T12:00:00Z";
+  assert.equal(await advance(15), 18);
+  assert.match(await page.innerText(".outlet-card"), /2026-12-02/);
+});
+
+test("usage requests pause in hidden and off-screen views and stop after navigation", async t => {
+  const { page, advance, requests } = await usagePolling(t);
+  await page.evaluate(() => Object.defineProperty(document, "hidden", { configurable: true, value: true }));
+  assert.equal(await advance(90), 1);
+  await page.evaluate(() => { delete document.hidden; });
+  assert.equal(await advance(2.5), 2);
+  await page.locator("#usage-panels").evaluate(el => el.style.transform = "translateY(250vh)");
+  assert.equal(await advance(90), 2);
+  await page.locator("#usage-panels").evaluate(el => el.style.transform = "");
+  assert.equal(await advance(2.5), 3);
+  const old = await page.locator("#usage-panels").elementHandle();
+  await page.click('[data-tab="overview"]');
+  await old.evaluate(el => el.refreshUsage(true));
+  assert.ok(await old.evaluate(el => !el.isConnected));
+  assert.equal(requests(), 3);
+});
+
+test("usage backs off on core and HTTP failures without blocking a manual retry", async t => {
+  const { page, reply, advance } = await usagePolling(t);
+  const core = reply.core;
+  delete reply.core;
+  reply.coreError = "正在等待 dae";
+  assert.equal(await advance(15), 2);
+  assert.match(await page.innerText(".usage-empty"), /正在等待 dae/);
+  assert.equal(await advance(27.5), 2);
+  assert.equal(await advance(2.5), 3);
+  assert.equal(await advance(57.5), 3);
+  delete reply.coreError;
+  reply.ok = false;
+  assert.equal(await advance(2.5), 4);
+  assert.equal(await advance(15), 4);
+  reply.ok = true;
+  reply.core = core;
+  await page.click(".usage-failed button");
+  await page.waitForSelector(".usage-row");
+  assert.equal(await advance(15), 6);
 });

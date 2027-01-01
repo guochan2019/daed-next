@@ -1,0 +1,410 @@
+--- a/cmd/run.go
++++ b/cmd/run.go
+@@ -485,60 +485,61 @@
+ 
+ 	var apiServer *nativeapi.Server
+ 	if conf.Api.Enabled {
+-		logHub := newFrameHub(rtStatus.snapshot().InstanceID, "logs", nativeapi.LogMaxBufferedRecords, nativeapi.LogRetentionSeconds*time.Second, nativeapi.LogMaxClients)
+-		eventHub := newFrameHub(rtStatus.snapshot().InstanceID, "events", nativeapi.EventMaxBufferedEvents, nativeapi.EventRetentionSeconds*time.Second, nativeapi.EventMaxClients)
+-		log.AddHook(&logHubHook{hub: logHub})
+-		provider := &nativeAPIProvider{
+-			supervisor:      runtimeSupervisor,
+-			status:          rtStatus,
+-			log:             log,
+-			geoDirs:         externGeoDataDirs,
+-			logHub:          logHub,
+-			eventHub:        eventHub,
+-			connectionBytes: !conf.Api.DisableConnectionBytes,
+-		}
+-		if active := runtimeSupervisor.activeSnapshot(); active != nil {
+-			provider.lastGenerationID = active.id
+-		}
+-		operations := newNativeAPIOperations(reloadManager, runtimeSupervisor)
+-		operations.events = provider
+-		server, err := nativeapi.NewServer(nativeAPIConfig(conf), provider, log)
++		countersOnly := daeStudioCountersOnly(conf.Api)
++		provider := &nativeAPIProvider{supervisor: runtimeSupervisor, status: rtStatus, log: log, geoDirs: externGeoDataDirs, countersOnly: countersOnly}
++		apiConfig := nativeAPIConfig(conf)
++		apiConfig.CountersOnly = countersOnly
++		server, err := nativeapi.NewServer(apiConfig, provider, log)
+ 		if err != nil {
+ 			_ = listener.Close()
+ 			cancel()
+ 			_ = c.Close()
+ 			return fmt.Errorf("initialize native api: %w", err)
+ 		}
+-		server.SetGroupProvider(provider)
+-		server.SetNodeProvider(provider)
+-		server.SetTrafficHistoryProvider(provider)
+ 		server.SetOutboundProvider(provider)
+-		server.SetMemoryProvider(provider)
+ 		server.SetDirectStatsProvider(provider)
+-		server.SetDatapathProvider(provider)
+-		server.SetRulesProvider(provider)
+-		server.SetProviderProvider(provider)
+-		server.SetGeoDataProvider(provider)
+-		server.SetDnsProvider(provider)
+-		server.SetConnectionProvider(provider)
+-		server.SetFlowProvider(provider)
+-		server.SetLogProvider(provider)
+-		server.SetEventProvider(provider)
+-		server.SetOperationProvider(operations)
+-		server.SetProbeProvider(operations)
+-		configSource, err := newConfigEditor(cfgFile, conf.Api, operations, reloadManager, runtimeSupervisor, log)
+-		if err != nil {
+-			_ = listener.Close()
+-			cancel()
+-			_ = c.Close()
+-			return fmt.Errorf("initialize config editor: %w", err)
+-		}
+-		server.SetConfigProvider(configSource)
+-		// Node create and delete edit the same managed tree, and a provider
+-		// refresh queues the reload the operations adapter owns.
+-		provider.config = configSource
+-		provider.operations = operations
+-		reloadManager.setReloadObserver(operations.FollowReload)
++		if !countersOnly {
++			logHub := newFrameHub(rtStatus.snapshot().InstanceID, "logs", nativeapi.LogMaxBufferedRecords, nativeapi.LogRetentionSeconds*time.Second, nativeapi.LogMaxClients)
++			eventHub := newFrameHub(rtStatus.snapshot().InstanceID, "events", nativeapi.EventMaxBufferedEvents, nativeapi.EventRetentionSeconds*time.Second, nativeapi.EventMaxClients)
++			log.AddHook(&logHubHook{hub: logHub})
++			provider.logHub, provider.eventHub = logHub, eventHub
++			provider.connectionBytes = !conf.Api.DisableConnectionBytes
++			if active := runtimeSupervisor.activeSnapshot(); active != nil {
++				provider.lastGenerationID = active.id
++			}
++			operations := newNativeAPIOperations(reloadManager, runtimeSupervisor)
++			operations.events = provider
++			server.SetGroupProvider(provider)
++			server.SetNodeProvider(provider)
++			server.SetTrafficHistoryProvider(provider)
++			server.SetMemoryProvider(provider)
++			server.SetDatapathProvider(provider)
++			server.SetRulesProvider(provider)
++			server.SetProviderProvider(provider)
++			server.SetGeoDataProvider(provider)
++			server.SetDnsProvider(provider)
++			server.SetConnectionProvider(provider)
++			server.SetFlowProvider(provider)
++			server.SetLogProvider(provider)
++			server.SetEventProvider(provider)
++			server.SetOperationProvider(operations)
++			server.SetProbeProvider(operations)
++			configSource, err := newConfigEditor(cfgFile, conf.Api, operations, reloadManager, runtimeSupervisor, log)
++			if err != nil {
++				_ = listener.Close()
++				cancel()
++				_ = c.Close()
++				return fmt.Errorf("initialize config editor: %w", err)
++			}
++			server.SetConfigProvider(configSource)
++			// Node create and delete edit the same managed tree, and a provider
++			// refresh queues the reload the operations adapter owns.
++			provider.config = configSource
++			provider.operations = operations
++			reloadManager.setReloadObserver(operations.FollowReload)
++		} else {
++			log.Info("DaeStudio: serving outbound counters only")
++		}
+ 		if err := server.Start(); err != nil {
+ 			_ = listener.Close()
+ 			cancel()
+--- a/cmd/run_controlplane.go
++++ b/cmd/run_controlplane.go
+@@ -86,7 +86,7 @@
+ 	prepareOnly bool,
+ 	dnsRoutingUnchanged bool,
+ 	isReloadBuild bool,
+-	routingTrace bool,
++	routingTrace, countersOnly bool,
+ ) (*control.ControlPlane, error) {
+ 	return control.NewControlPlaneWithContextOptions(
+ 		ctx,
+@@ -109,6 +109,7 @@
+ 			SystemDNSResolver:     systemDNSResolver,
+ 			NodeDisplayTags:       nodeDisplayTags,
+ 			RoutingTraceEnabled:   routingTrace,
++			CountersOnly:          countersOnly,
+ 		},
+ 	)
+ }
+@@ -481,8 +482,10 @@
+ 	// can read them, and the direct observer costs datapath time per packet.
+ 	// With api.enabled=false none of them may cost anything, so they follow
+ 	// the API switch; the direct observer additionally needs its own opt-in.
+-	control.ConfigureDnsLog(conf.Api.Enabled)
+-	control.ConfigureFlowStats(conf.Api.Enabled)
++	countersOnly := daeStudioCountersOnly(conf.Api)
++	detailed := conf.Api.Enabled && !countersOnly
++	control.ConfigureDnsLog(detailed)
++	control.ConfigureFlowStats(detailed)
+ 	control.ConfigureDirectStats(control.ResolveDirectStats(log, conf.Api.Enabled && conf.Api.DirectStats))
+ 	c, err = buildControlPlaneRuntime(
+ 		ctx,
+@@ -502,7 +505,7 @@
+ 		prepareOnly,
+ 		dnsRoutingUnchanged,
+ 		isReloadBuild,
+-		conf.Api.Enabled,
++		detailed, countersOnly,
+ 	)
+ 	if err != nil {
+ 		return nil, err
+--- a/cmd/nativeapi_provider.go
++++ b/cmd/nativeapi_provider.go
+@@ -37,11 +37,28 @@
+ 	}
+ }
+ 
++// This separate DaeStudio build restricts only the local, token-protected
++// listener used by the panel. Existing include files need no format change.
++func daeStudioCountersOnly(a config.Api) bool {
++	if !a.Enabled || a.Listen != "127.0.0.1:19527" || len(a.Secret) != 64 ||
++		a.ConfigWrite || a.UI != "" || a.AllowAnonymousLoopback ||
++		len(a.AllowOrigins) != 0 || len(a.AllowedHosts) != 0 {
++		return false
++	}
++	for _, c := range a.Secret {
++		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
++			return false
++		}
++	}
++	return true
++}
++
+ type nativeAPIProvider struct {
+-	supervisor *runtimeSupervisor
+-	status     *runtimeStatus
+-	log        *logrus.Logger
+-	geoDirs    []string
++	countersOnly bool
++	supervisor   *runtimeSupervisor
++	status       *runtimeStatus
++	log          *logrus.Logger
++	geoDirs      []string
+ 
+ 	// connectionBytes reports cumulative bytes on connection entries. Only
+ 	// userspace flows carry them, so it can be turned off for deployments that
+--- a/cmd/nativeapi_runtime.go
++++ b/cmd/nativeapi_runtime.go
+@@ -91,7 +91,11 @@
+ 	result := nativeapi.RuntimeOutbounds{
+ 		ObservedAt:   snapshot.ObservedAt.UTC().Format(time.RFC3339),
+ 		CounterSince: since.UTC().Format(time.RFC3339),
+-		Outbounds:    projectOutboundCounters(snapshot, plane),
++	}
++	rows, status := projectOutboundCounters(snapshot, plane)
++	result.Outbounds = rows
++	if p.countersOnly {
++		result.DaeStudioDirectStatus = status
+ 	}
+ 	return result, nil
+ }
+@@ -99,7 +103,7 @@
+ // projectOutboundCounters projects the internal snapshot into API rows. The
+ // builtin block row is omitted: blocked traffic is dropped in the datapath and
+ // never reaches a counter, so the row could only ever report zeros.
+-func projectOutboundCounters(snapshot control.OutboundCountersSnapshot, plane *control.ControlPlane) []nativeapi.OutboundCounters {
++func projectOutboundCounters(snapshot control.OutboundCountersSnapshot, plane *control.ControlPlane) ([]nativeapi.OutboundCounters, string) {
+ 	outbounds := make([]nativeapi.OutboundCounters, 0, len(snapshot.Outbounds))
+ 	for _, outbound := range snapshot.Outbounds {
+ 		if outbound.Kind == "builtin" && outbound.Name == "block" {
+@@ -115,8 +119,7 @@
+ 			Errors:            *nativeAPIUInt64(outbound.Errors),
+ 		})
+ 	}
+-	attributeDirectStats(plane, outbounds)
+-	return outbounds
++	return outbounds, attributeDirectStats(plane, outbounds)
+ }
+ 
+ // attributeDirectStats folds the opt-in kernel-direct observer into the builtin
+@@ -125,14 +128,19 @@
+ // outbound shows zero there. Kernel-direct bytes are link bytes, while the row's
+ // userspace contribution is payload bytes: the row is a total, not a single
+ // unit, and the projection is only applied when api.direct_stats is on.
+-func attributeDirectStats(plane *control.ControlPlane, outbounds []nativeapi.OutboundCounters) {
++func attributeDirectStats(plane *control.ControlPlane, outbounds []nativeapi.OutboundCounters) string {
+ 	if plane == nil || !control.DirectStatsEnabled() {
+-		return
++		return "disabled"
+ 	}
+ 	// A partial read still carries the counters of every live generation that
+ 	// could be read; do not discard them because one retired map failed.
+-	counters, _ := plane.DirectStatsSnapshot()
++	counters, err := plane.DirectStatsSnapshot()
+ 	mergeDirectStatsCounters(outbounds, counters)
++	status := plane.DirectStatsStatus()
++	if err != nil || status.LastError != "" || !status.Attached {
++		return "partial"
++	}
++	return "active"
+ }
+ 
+ func mergeDirectStatsCounters(outbounds []nativeapi.OutboundCounters, counters control.DirectStatsCounters) {
+--- a/cmd/nativeapi_runtime_test.go
++++ b/cmd/nativeapi_runtime_test.go
+@@ -184,7 +184,10 @@
+ 			{Name: "proxy", Kind: "group", UploadBytes: 33, DownloadBytes: 44},
+ 		},
+ 	}
+-	rows := projectOutboundCounters(snapshot, nil)
++	rows, status := projectOutboundCounters(snapshot, nil)
++	if status != "disabled" {
++		t.Fatal(status)
++	}
+ 	if len(rows) != 2 {
+ 		t.Fatalf("rows = %#v, want direct and proxy only", rows)
+ 	}
+--- /dev/null
++++ b/cmd/daestudio_test.go
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// DaeStudio changes to dae v2.1.3.
++package cmd
++
++import (
++	"github.com/daeuniverse/dae/config"
++	"github.com/daeuniverse/dae/control"
++	"strings"
++	"testing"
++)
++
++func TestDaeStudioModes(t *testing.T) {
++	a := config.Api{Enabled: true, Listen: "127.0.0.1:19527", Secret: strings.Repeat("ab", 32)}
++	for _, direct := range []bool{false, true} {
++		a.DirectStats = direct
++		if !daeStudioCountersOnly(a) || a.Validate() != nil {
++			t.Fatal("managed listener not recognized")
++		}
++	}
++	for i, alter := range []func(*config.Api){
++		func(a *config.Api) { a.Enabled = false }, func(a *config.Api) { a.Listen = "127.0.0.1:9527" },
++		func(a *config.Api) { a.ConfigWrite = true }, func(a *config.Api) { a.UI = "/srv" },
++		func(a *config.Api) { a.Secret = "" }, func(a *config.Api) { a.Secret = strings.Repeat("g", 64) },
++		func(a *config.Api) { a.AllowOrigins = []string{"http://localhost"} },
++		func(a *config.Api) { a.AllowAnonymousLoopback = true }, func(a *config.Api) { a.AllowedHosts = []string{"localhost"} },
++	} {
++		b := a
++		alter(&b)
++		if daeStudioCountersOnly(b) {
++			t.Fatalf("case %d affected unrelated listener", i)
++		}
++	}
++	prior := control.DirectStatsEnabled()
++	defer control.ConfigureDirectStats(prior)
++	control.ConfigureDirectStats(true)
++	if got := attributeDirectStats(&control.ControlPlane{}, nil); got != "partial" {
++		t.Fatal(got)
++	}
++}
+--- a/component/nativeapi/server.go
++++ b/component/nativeapi/server.go
+@@ -27,6 +27,7 @@
+ )
+ 
+ type Config struct {
++	CountersOnly           bool
+ 	Listen                 string
+ 	Secret                 string
+ 	AllowAnonymousLoopback bool
+@@ -433,6 +434,11 @@
+ 	ctx = context.WithValue(ctx, fullDiscoveryKey, fullDiscovery)
+ 	r = r.WithContext(ctx)
+ 
++	// Keep normal Host, Origin and bearer checks in front of the allowlist.
++	if s.cfg.CountersOnly && r.URL.Path != "/api/v1/runtime/outbounds" && r.URL.Path != "/api/v1/runtime/direct-stats" {
++		writeError(w, requestID, http.StatusNotFound, codeCapabilityNotSupported, "only outbound statistics are enabled")
++		return
++	}
+ 	if isUnavailablePath(r.URL.Path) {
+ 		writeError(w, requestID, http.StatusNotFound, codeCapabilityNotSupported, "resource is not supported by this engine")
+ 		return
+--- a/component/nativeapi/types.go
++++ b/component/nativeapi/types.go
+@@ -533,9 +533,10 @@
+ 
+ // RuntimeOutbounds is the per-outbound counter projection.
+ type RuntimeOutbounds struct {
+-	ObservedAt   string             `json:"observed_at"`
+-	CounterSince string             `json:"counter_since"`
+-	Outbounds    []OutboundCounters `json:"outbounds"`
++	DaeStudioDirectStatus string             `json:"daestudio_direct_status,omitempty"`
++	ObservedAt            string             `json:"observed_at"`
++	CounterSince          string             `json:"counter_since"`
++	Outbounds             []OutboundCounters `json:"outbounds"`
+ }
+ 
+ // OutboundCounters is one outbound's cumulative counters. Byte totals are
+--- /dev/null
++++ b/component/nativeapi/daestudio_test.go
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// DaeStudio changes to dae v2.1.3.
++package nativeapi
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestDaeStudioRestrictedAPI(t *testing.T) {
++	token := strings.Repeat("ab", 32)
++	s := newTestServer(t, Config{CountersOnly: true, Secret: token}, fakeRuntimeProvider{runtime: testRuntime()})
++	withRuntimeProviders(s)
++	s.SetOutboundProvider(fakeOutboundProvider{outbounds: RuntimeOutbounds{DaeStudioDirectStatus: "partial"}})
++	for _, tc := range []struct {
++		method, path string
++		code         int
++	}{
++		{"GET", "/api/v1/runtime/outbounds", 200}, {"GET", "/api/v1/runtime/direct-stats", 200},
++		{"POST", "/api/v1/runtime/outbounds", 405}, {"GET", "/api/v1/runtime", 404},
++		{"POST", "/api/v1/operations/reload", 404}, {"GET", "/api/v1/logs", 404},
++		{"GET", "/api/v1/runtime/memory", 404}, {"GET", "/api/v1/dns/log", 404},
++		{"GET", "/api/v1/flows", 404}, {"GET", "/api/v1/groups", 404},
++	} {
++		r := doRequest(s, tc.method, tc.path, "127.0.0.1:1234", map[string]string{"Authorization": "Bearer " + token})
++		if r.Code != tc.code {
++			t.Fatalf("%s %s = %d", tc.method, tc.path, r.Code)
++		}
++		if tc.path == "/api/v1/runtime/outbounds" && tc.code == 200 && decodeJSON(t, r)["daestudio_direct_status"] != "partial" {
++			t.Fatal("missing status")
++		}
++	}
++	r := doRequest(s, "GET", "/api/v1/runtime/outbounds", "127.0.0.1:1234", nil)
++	if r.Code != 401 {
++		t.Fatal("unauthorized counter read", r.Code)
++	}
++}
+--- a/control/control_plane.go
++++ b/control/control_plane.go
+@@ -194,6 +194,8 @@
+ 	// listener settings cannot change on reload, so deciding this at build time
+ 	// is safe.
+ 	RoutingTraceEnabled bool
++	// DaeStudio's restricted listener never serves runtime or memory history.
++	CountersOnly bool
+ }
+ 
+ var (
+@@ -887,7 +889,9 @@
+ 	// Rotate the traffic buckets on a fixed cadence so the forwarding path never
+ 	// reads the clock to record a byte. Safe to call per generation: it starts
+ 	// one goroutine per process over the process-lifetime store.
+-	startRuntimeStatsSampler(processRuntimeStatsStore())
++	if !buildOpts.CountersOnly {
++		startRuntimeStatsSampler(processRuntimeStatsStore())
++	}
+ 
+ 	// Transfer every dialer, group health registration and the shared transport
+ 	// cache namespace into structured runtime ownership. The constructor's
+@@ -968,7 +972,9 @@
+ 	SetAnyfromSoMark(global.SoMarkFromDae)
+ 	plane.deferFuncs = append(plane.deferFuncs, plane.closePublishedListenerFiles)
+ 	plane.startRealDomainNegJanitor()
+-	plane.startMemorySampler()
++	if !buildOpts.CountersOnly {
++		plane.startMemorySampler()
++	}
+ 
+ 	var upstreamHostResolver func(ctx context.Context, host string, network string) (*netutils.Ip46, error, error)
+ 	if len(bootstrapResolvers) > 0 {

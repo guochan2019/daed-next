@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"daed-next/internal/model"
@@ -20,34 +21,95 @@ var regionRegexMap = map[string]string{
 	"UK": "UK|GB|Britain|英国|伦敦",
 }
 
-// EnabledNodes filters st.Nodes down to enabled nodes whose parent subscription (if any) is also enabled.
-func EnabledNodes(st model.AppState) []model.Node {
-	enabledSubs := map[string]model.Subscription{}
-	for _, s := range st.Subscriptions {
-		if s.Enabled {
-			enabledSubs[s.ID] = s
-		}
+// A nodePool refers to enabled records without copying their URIs and
+// metadata. An unfiltered slice needs no index table. Tags come from the
+// current subscriptions even when the last import stored an old tag.
+type nodePool struct {
+	nodes   []model.Node
+	indices []int
+	tags    map[string]string
+}
+
+func (p nodePool) len() int {
+	if p.indices == nil {
+		return len(p.nodes)
 	}
-	var out []model.Node
-	for _, n := range st.Nodes {
-		if !n.Enabled || strings.TrimSpace(n.URI) == "" {
+	return len(p.indices)
+}
+
+func (p nodePool) at(i int) *model.Node {
+	if p.indices != nil {
+		i = p.indices[i]
+	}
+	return &p.nodes[i]
+}
+
+func (p nodePool) tag(node *model.Node) string {
+	if node.SubID != "" && p.tags != nil {
+		return p.tags[node.SubID]
+	}
+	return node.SubTag
+}
+
+func enabledPool(st model.AppState) nodePool {
+	p := nodePool{nodes: st.Nodes, tags: enabledSubTags(st.Subscriptions)}
+	for i := range p.nodes {
+		if !nodeEnabled(&p.nodes[i], p.tags) {
+			if p.indices == nil {
+				p.indices = make([]int, i, len(p.nodes))
+				for j := range i {
+					p.indices[j] = j
+				}
+			}
 			continue
 		}
-		if n.SubID != "" {
-			sub, ok := enabledSubs[n.SubID]
-			if !ok {
-				continue
-			}
-			n.SubTag = sub.Tag
+		if p.indices != nil {
+			p.indices = append(p.indices, i)
 		}
-		out = append(out, n)
+	}
+	return p
+}
+
+// EnabledNodes returns independently editable node records to its callers.
+func EnabledNodes(st model.AppState) []model.Node {
+	p := enabledPool(st)
+	if p.len() == 0 {
+		return nil
+	}
+	out := make([]model.Node, p.len())
+	for i := range out {
+		node := p.at(i)
+		out[i] = *node
+		out[i].SubTag = p.tag(node)
 	}
 	return out
 }
 
+func enabledSubTags(subs []model.Subscription) map[string]string {
+	tags := make(map[string]string, len(subs))
+	for i := range subs {
+		s := &subs[i]
+		if s.Enabled {
+			tags[s.ID] = s.Tag
+		}
+	}
+	return tags
+}
+
+func nodeEnabled(n *model.Node, tags map[string]string) bool {
+	if !n.Enabled || strings.TrimSpace(n.URI) == "" {
+		return false
+	}
+	if n.SubID == "" {
+		return true
+	}
+	_, ok := tags[n.SubID]
+	return ok
+}
+
 // MatchNodesForGroup evaluates a Group's smart filter against the active node pool.
 func MatchNodesForGroup(g model.Group, activeNodes []model.Node) []model.Node {
-	idxs := matchNodeIndicesForGroup(g, activeNodes)
+	idxs := matchNodeIndicesForGroup(g, nodePool{nodes: activeNodes}, nil)
 	matched := make([]model.Node, len(idxs))
 	for i, idx := range idxs {
 		matched[i] = activeNodes[idx]
@@ -55,7 +117,18 @@ func MatchNodesForGroup(g model.Group, activeNodes []model.Node) []model.Node {
 	return matched
 }
 
-func matchNodeIndicesForGroup(g model.Group, activeNodes []model.Node) []int {
+func matchNodeIndicesForGroup(g model.Group, activeNodes nodePool, buf []int) []int {
+	matched := buf[:0]
+	visitGroupMatches(g, activeNodes, func(i int) bool {
+		matched = append(matched, i)
+		return true
+	})
+	return matched
+}
+
+// Returning false from visit stops the scan, e.g. as soon as a fixed index
+// is known to be in range. No candidate slice is needed during validation.
+func visitGroupMatches(g model.Group, activeNodes nodePool, visit func(int) bool) {
 	f := g.Filter
 	manualSet := map[string]bool{}
 	for _, t := range f.ManualNodeTags {
@@ -111,10 +184,12 @@ func matchNodeIndicesForGroup(g model.Group, activeNodes []model.Node) []int {
 
 	hasDynamic := len(subIDs) > 0 || len(subSet) > 0 || len(regionSet) > 0 || len(incKws) > 0 || len(excKws) > 0 || incRe != nil || excRe != nil
 
-	var matched []int
-	for idx, n := range activeNodes {
+	for idx := range activeNodes.len() {
+		n := activeNodes.at(idx)
 		if manualSet[n.Tag] {
-			matched = append(matched, idx)
+			if !visit(idx) {
+				return
+			}
 			continue
 		}
 		if !hasDynamic && len(manualSet) > 0 {
@@ -127,7 +202,7 @@ func matchNodeIndicesForGroup(g model.Group, activeNodes []model.Node) []int {
 		if len(subIDs) > 0 && !subIDs[source] {
 			continue
 		}
-		if len(subSet) > 0 && !subSet[n.SubTag] {
+		if len(subSet) > 0 && !subSet[activeNodes.tag(n)] {
 			continue
 		}
 		if len(regionSet) > 0 {
@@ -144,7 +219,10 @@ func matchNodeIndicesForGroup(g model.Group, activeNodes []model.Node) []int {
 				continue
 			}
 		}
-		lowName := strings.ToLower(n.Name)
+		var lowName string
+		if len(incKws) > 0 || len(excKws) > 0 {
+			lowName = strings.ToLower(n.Name)
+		}
 		incOK := true
 		for _, kw := range incKws {
 			if !strings.Contains(lowName, kw) {
@@ -171,38 +249,49 @@ func matchNodeIndicesForGroup(g model.Group, activeNodes []model.Node) []int {
 		if excRe != nil && excRe.MatchString(n.Name) {
 			continue
 		}
-		matched = append(matched, idx)
+		if !visit(idx) {
+			return
+		}
 	}
-	return matched
 }
 
 // Node aliases are allocated once and shared by the node block and group filters.
-func nodeAliases(nodes []model.Node) []string {
-	aliases := make([]string, len(nodes))
-	used := make(map[string]bool)
-	for i, node := range nodes {
-		base := sanitizeIdentifier(node.Tag)
+func nodeAliases(nodes []model.Node) []string { return nodePool{nodes: nodes}.aliases() }
+func (nodes nodePool) aliases() []string {
+	aliases := make([]string, nodes.len())
+	// Remember the first untried suffix per base, including aliases
+	// occupied by a literal tag. This preserves first-free numbering.
+	next := make(map[string]int, nodes.len())
+	for i := range nodes.len() {
+		base := sanitizeIdentifier(nodes.at(i).Tag)
 		if base == "" {
 			base = "node"
 		}
 		alias := base
-		for n := 2; used[alias]; n++ {
-			alias = fmt.Sprintf("%s_%d", base, n)
+		if n := next[base]; n != 0 {
+			for {
+				alias = base + "_" + strconv.Itoa(n)
+				n++
+				if next[alias] == 0 {
+					break
+				}
+			}
+			next[base] = n
 		}
 		aliases[i] = alias
-		used[alias] = true
+		next[alias] = 2
 	}
 	return aliases
 }
 
 // NodeAliasNames uses the same enabled order and collision suffixes as node {}.
 func NodeAliasNames(st model.AppState) map[string]string {
-	nodes := EnabledNodes(st)
-	names := make(map[string]string, len(nodes))
-	for i, alias := range nodeAliases(nodes) {
-		name := strings.TrimSpace(nodes[i].Name)
+	nodes := enabledPool(st)
+	names := make(map[string]string, nodes.len())
+	for i, alias := range nodes.aliases() {
+		name := strings.TrimSpace(nodes.at(i).Name)
 		if name == "" {
-			name = nodes[i].Tag
+			name = nodes.at(i).Tag
 		}
 		names[alias] = name
 	}
@@ -210,9 +299,10 @@ func NodeAliasNames(st model.AppState) map[string]string {
 }
 
 // selectedNode returns the exact fixed node, including support for older saved tags.
-func selectedNode(group model.Group, nodes []model.Node) (int, error) {
+func selectedNode(group model.Group, nodes nodePool) (int, error) {
 	found := -1
-	for i, node := range nodes {
+	for i := range nodes.len() {
+		node := nodes.at(i)
 		if group.PinnedNodeID != "" && group.PinnedNodeID != node.ID ||
 			group.PinnedNodeID == "" && group.PinnedNodeTag != node.Tag {
 			continue
@@ -232,13 +322,21 @@ func hasPin(group model.Group) bool {
 	return group.Policy == "fixed" && (group.PinnedNodeID != "" || group.PinnedNodeTag != "")
 }
 
-// ValidateOutbounds catches missing/disabled group references and empty managed groups
-// that dae either rejects with opaque errors or accepts syntactically without usable nodes.
 // runtimeState keeps the public template editable while no nodes are available.
 func runtimeState(st model.AppState) model.AppState {
-	if !st.DirectWithoutNodes || len(EnabledNodes(st)) > 0 {
+	if !st.DirectWithoutNodes {
 		return st
 	}
+	tags := enabledSubTags(st.Subscriptions)
+	for i := range st.Nodes {
+		if nodeEnabled(&st.Nodes[i], tags) {
+			return st
+		}
+	}
+	return directState(st)
+}
+
+func directState(st model.AppState) model.AppState {
 	st.Groups = nil
 	st.Routing = model.RoutingConfig{Mode: "visual", Fallback: "direct"}
 	st.DNS = model.DNSConfig{
@@ -249,8 +347,9 @@ func runtimeState(st model.AppState) model.AppState {
 	return st
 }
 
+// ValidateOutbounds catches missing and disabled references and empty managed groups.
 func ValidateOutbounds(st model.AppState) error {
-	nodes := EnabledNodes(st)
+	nodes := enabledPool(st)
 	builtinOutbounds := map[string]bool{
 		"direct":      true,
 		"must_direct": true,
@@ -301,7 +400,7 @@ func ValidateOutbounds(st model.AppState) error {
 		}
 	}
 
-	if st.DirectWithoutNodes && len(nodes) == 0 {
+	if st.DirectWithoutNodes && nodes.len() == 0 {
 		return nil
 	}
 
@@ -321,7 +420,11 @@ func ValidateOutbounds(st model.AppState) error {
 		if !referenced[sanitizeIdentifier(group.Name)] {
 			continue
 		}
-		count := len(MatchNodesForGroup(group, nodes))
+		count := 0
+		visitGroupMatches(group, nodes, func(int) bool {
+			count++
+			return group.Policy == "fixed" && count <= group.FixedIndex
+		})
 		if count == 0 {
 			return fmt.Errorf("策略组 %s 没有匹配的启用节点，请选择节点或订阅源后再应用", group.Name)
 		}
@@ -332,7 +435,11 @@ func ValidateOutbounds(st model.AppState) error {
 	return nil
 }
 
-func renderGroupFilter(group model.Group, nodes []model.Node, aliases []string) []string {
+// Index buffers are reused across groups for this render only. The output
+// strings hold no references to the temporary indices.
+type filterScratch struct{ matches, sources []int }
+
+func (buf *filterScratch) renderGroupFilter(group model.Group, nodes nodePool, aliases []string) []string {
 	if group.Mode == "uci" {
 		if group.RawFilterDSL == "" {
 			return nil
@@ -361,36 +468,48 @@ func renderGroupFilter(group model.Group, nodes []model.Node, aliases []string) 
 		return lines
 	}
 	// Evaluate against aliases by exact slice index.
-	matchedIdxs := matchNodeIndicesForGroup(group, nodes)
-	if len(matchedIdxs) == 0 {
+	buf.matches = matchNodeIndicesForGroup(group, nodes, buf.matches)
+	if len(buf.matches) == 0 {
 		return []string{"filter: name(regex: '^$')"}
 	}
-	if len(matchedIdxs) == len(nodes) {
+	if len(buf.matches) == nodes.len() {
 		return nil
 	}
-	tags := make([]string, 0, len(matchedIdxs))
-	for _, idx := range matchedIdxs {
-		tags = append(tags, aliases[idx])
-	}
-	clause := fmt.Sprintf("name(%s)", strings.Join(tags, ", "))
+	var sources []int
 	if len(group.Filter.SubIDs) > 0 {
 		sourceOnly := model.Group{Filter: model.GroupFilterRule{SubIDs: group.Filter.SubIDs, ManualNodeTags: group.Filter.ManualNodeTags}}
-		indexes := matchNodeIndicesForGroup(sourceOnly, nodes)
-		if len(indexes) > len(tags) && len(indexes) < len(nodes) {
-			var sourceNames []string
-			for _, i := range indexes {
-				sourceNames = append(sourceNames, aliases[i])
-			}
-			other := group
-			other.Filter.SubIDs = nil
-			var otherNames []string
-			for _, i := range matchNodeIndicesForGroup(other, nodes) {
-				otherNames = append(otherNames, aliases[i])
-			}
-			clause = fmt.Sprintf("name(%s) && name(%s)", strings.Join(sourceNames, ", "), strings.Join(otherNames, ", "))
+		buf.sources = matchNodeIndicesForGroup(sourceOnly, nodes, buf.sources)
+		if len(buf.sources) > len(buf.matches) && len(buf.sources) < nodes.len() {
+			sources = buf.sources
+			group.Filter.SubIDs = nil
+			buf.matches = matchNodeIndicesForGroup(group, nodes, buf.matches)
 		}
 	}
-	return []string{"filter: " + clause}
+	var clause strings.Builder
+	writeNames := func(indices []int) {
+		clause.WriteString("name(")
+		for i, idx := range indices {
+			if i > 0 {
+				clause.WriteString(", ")
+			}
+			clause.WriteString(aliases[idx])
+		}
+		clause.WriteByte(')')
+	}
+	size := len("filter: name() && name()")
+	for _, list := range [][]int{sources, buf.matches} {
+		for _, idx := range list {
+			size += len(aliases[idx]) + 2
+		}
+	}
+	clause.Grow(size)
+	clause.WriteString("filter: ")
+	if sources != nil {
+		writeNames(sources)
+		clause.WriteString(" && ")
+	}
+	writeNames(buf.matches)
+	return []string{clause.String()}
 }
 
 // RenderRoutingRuleExpr renders a single visual routing rule into dae DSL condition -> outbound.
@@ -459,12 +578,40 @@ func HasProbeDirectRule(config string) bool {
 // RenderConfig compiles the application state into a config.dae document.
 func RenderConfig(st model.AppState) string { return renderConfig(st, nil, false) }
 func renderConfig(st model.AppState, p *UCIPolicy, legacyOrder bool) string {
-	isDirectFallback := st.DirectWithoutNodes && len(EnabledNodes(st)) == 0
-	st = runtimeState(st)
+	activeNodes := enabledPool(st)
+	isDirectFallback := st.DirectWithoutNodes && activeNodes.len() == 0
+	if isDirectFallback {
+		st = directState(st)
+	}
 	var b strings.Builder
-	activeNodes := EnabledNodes(st)
-	aliases := nodeAliases(activeNodes)
+	aliases := activeNodes.aliases()
 	nodeDomains := collectNodeServerDomains(activeNodes)
+	// Reserve space for the node block and automatic domain guards. Avoid
+	// repeated copies of the entire config as large subscriptions grow.
+	size := 1024
+	for i := range activeNodes.len() {
+		size += len(activeNodes.at(i).URI) + len(aliases[i]) + 9
+	}
+	lists := 0
+	if st.DNS.Mode != "dsl" && len(st.DNS.Upstreams) > 0 {
+		lists++
+	}
+	if st.Routing.Mode != "dsl" {
+		lists++
+	}
+	for _, domain := range nodeDomains {
+		size += lists * (len(domain) + 7)
+	}
+	b.Grow(size)
+	writeDomains := func() {
+		for i, domain := range nodeDomains {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString("full:")
+			b.WriteString(domain)
+		}
+	}
 
 	b.WriteString("# ==============================================================================\n")
 	b.WriteString("# Generated by DaeStudio (daed-next) — Modern High-Performance dae Control Plane\n")
@@ -552,8 +699,13 @@ func renderConfig(st model.AppState, p *UCIPolicy, legacyOrder bool) string {
 
 	// 3. Node Block (all enabled manual + subscription nodes with unique tags)
 	b.WriteString("node {\n")
-	for i, n := range activeNodes {
-		fmt.Fprintf(&b, "    %s: '%s'\n", aliases[i], escapeSingleQuote(strings.TrimSpace(n.URI)))
+	for i := range activeNodes.len() {
+		n := activeNodes.at(i)
+		b.WriteString("    ")
+		b.WriteString(aliases[i])
+		b.WriteString(": '")
+		b.WriteString(escapeSingleQuote(strings.TrimSpace(n.URI)))
+		b.WriteString("'\n")
 	}
 	b.WriteString("}\n\n")
 
@@ -618,12 +770,10 @@ func renderConfig(st model.AppState, p *UCIPolicy, legacyOrder bool) string {
 		// Auto-bypass proxy node entry domains via domestic DNS to prevent bootstrap deadlock!
 		directDNSTag := pickDirectDNSTag(st.DNS)
 		if len(nodeDomains) > 0 && directDNSTag != "" {
-			fullList := make([]string, len(nodeDomains))
-			for i, d := range nodeDomains {
-				fullList[i] = "full:" + d
-			}
 			b.WriteString("            # [Auto:NodeDomains] 代理节点入口域名走直连 DNS 解析（防死锁）\n")
-			b.WriteString(fmt.Sprintf("            qname(%s) -> %s\n", strings.Join(fullList, ", "), directDNSTag))
+			b.WriteString("            qname(")
+			writeDomains()
+			b.WriteString(") -> " + directDNSTag + "\n")
 		}
 
 		for _, r := range st.DNS.RequestRules {
@@ -671,6 +821,7 @@ func renderConfig(st model.AppState, p *UCIPolicy, legacyOrder bool) string {
 	b.WriteString("}\n\n")
 
 	// 5. Group Block
+	var filters filterScratch
 	b.WriteString("group {\n")
 	for _, grp := range st.Groups {
 		if !grp.Enabled {
@@ -687,8 +838,10 @@ func renderConfig(st model.AppState, p *UCIPolicy, legacyOrder bool) string {
 			b.WriteString(fmt.Sprintf("    # %s\n", desc))
 		}
 		b.WriteString(fmt.Sprintf("    %s {\n", name))
-		for _, fl := range renderGroupFilter(grp, activeNodes, aliases) {
-			b.WriteString("        " + fl + "\n")
+		for _, fl := range filters.renderGroupFilter(grp, activeNodes, aliases) {
+			b.WriteString("        ")
+			b.WriteString(fl)
+			b.WriteByte('\n')
 		}
 		policy := sanitizeDSLToken(grp.Policy)
 		if policy == "" {
@@ -736,12 +889,10 @@ func renderConfig(st model.AppState, p *UCIPolicy, legacyOrder bool) string {
 		}
 	} else {
 		if len(nodeDomains) > 0 {
-			fullList := make([]string, len(nodeDomains))
-			for i, d := range nodeDomains {
-				fullList[i] = "full:" + d
-			}
 			b.WriteString("    # [Auto:NodeDomains] 代理节点入口域名强制直连（防回环）\n")
-			b.WriteString(fmt.Sprintf("    domain(%s) -> must_direct\n", strings.Join(fullList, ", ")))
+			b.WriteString("    domain(")
+			writeDomains()
+			b.WriteString(") -> must_direct\n")
 		}
 		writeRule := func(r model.RoutingRule, ipv4Only bool) {
 			expr := RenderRoutingRuleExpr(r)
@@ -799,25 +950,42 @@ func renderConfig(st model.AppState, p *UCIPolicy, legacyOrder bool) string {
 	b.WriteString("}\n")
 	b.WriteString("\n# daed-next: local native API for per-client connection statistics\napi {\n    enabled: true\n    listen: '127.0.0.1:9527'\n    allow_anonymous_loopback: true\n}\n")
 
+	if file := UsageInclude(st.UsageMode); file != "" {
+		b.WriteString("\ninclude {\n    " + file + "\n}\n")
+	}
 	return b.String()
+}
+
+// Only fixed names are interpolated into the dae include directive.
+func UsageInclude(mode string) string {
+	switch mode {
+	case "relay", "full":
+		return "daestudio-usage-" + mode + ".dae"
+	}
+	return ""
 }
 
 var validDNSHostRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$`)
 
-func collectNodeServerDomains(nodes []model.Node) []string {
-	seen := map[string]bool{}
+func collectNodeServerDomains(nodes nodePool) []string {
+	var seen map[string]bool
 	var domains []string
-	for _, n := range nodes {
+	for i := range nodes.len() {
+		n := nodes.at(i)
 		addr := strings.Trim(strings.TrimSpace(n.Address), "[]")
 		if addr == "" || addr == "127.0.0.1" || addr == "localhost" {
 			continue
 		}
-		if net.ParseIP(addr) != nil {
+		if ((addr[0] >= '0' && addr[0] <= '9') || strings.Contains(addr, ":")) && net.ParseIP(addr) != nil {
 			continue
 		}
 		low := strings.ToLower(strings.TrimSuffix(addr, "."))
 		if len(low) > 253 || !validDNSHostRe.MatchString(low) {
 			continue
+		}
+		if seen == nil {
+			seen = make(map[string]bool, nodes.len())
+			domains = make([]string, 0, nodes.len())
 		}
 		if !seen[low] {
 			seen[low] = true
@@ -873,9 +1041,10 @@ func sanitizeSingleLine(s string) string {
 	return strings.TrimSpace(s)
 }
 
+var dslCleaner = strings.NewReplacer("\r", "", "\n", "", "{", "", "}", "", ";", "")
+
 func sanitizeDSLToken(s string) string {
-	s = strings.NewReplacer("\r", "", "\n", "", "{", "", "}", "", ";", "").Replace(s)
-	return strings.TrimSpace(s)
+	return strings.TrimSpace(dslCleaner.Replace(s))
 }
 
 func escapeSingleQuote(s string) string {
@@ -893,13 +1062,24 @@ func sanitizeIdentifier(s string) string {
 	var out strings.Builder
 	for i, r := range s {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || (i > 0 && ((r >= '0' && r <= '9') || r == '-')) {
-			out.WriteRune(r)
-		} else if r >= '0' && r <= '9' && i == 0 {
+			if out.Len() > 0 {
+				out.WriteRune(r)
+			}
+			continue
+		}
+		if out.Len() == 0 {
+			out.Grow(len(s) + 2)
+			out.WriteString(s[:i])
+		}
+		if r >= '0' && r <= '9' && i == 0 {
 			out.WriteString("n_")
 			out.WriteRune(r)
 		} else {
 			out.WriteRune('_')
 		}
+	}
+	if out.Len() == 0 {
+		return s
 	}
 	return out.String()
 }

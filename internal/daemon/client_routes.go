@@ -21,6 +21,9 @@ type ClientRouteStat struct {
 type ClientRecentConn struct {
 	Time       string `json:"time,omitempty"`
 	Target     string `json:"target"`
+	TargetIP   string `json:"targetIP,omitempty"`
+	SourceIP   string `json:"sourceIP,omitempty"`
+	SourcePort uint16 `json:"sourcePort,omitempty"`
 	Network    string `json:"network,omitempty"`
 	Outbound   string `json:"outbound"`
 	Dialer     string `json:"dialer,omitempty"`
@@ -153,8 +156,11 @@ func parseClientLine(line string, local map[netip.Addr]bool) (netip.Addr, string
 	if err != nil || host == "" || (port == "53" && qname != "") {
 		return netip.Addr{}, "", ClientRecentConn{}
 	}
-	if dest, err := netip.ParseAddrPort(targetIP); err == nil && hiddenClientTarget(dest.Addr(), local) {
-		return netip.Addr{}, "", ClientRecentConn{}
+	if dest, err := netip.ParseAddrPort(targetIP); err == nil {
+		if hiddenClientTarget(dest.Addr(), local) {
+			return netip.Addr{}, "", ClientRecentConn{}
+		}
+		c.TargetIP = dest.Addr().Unmap().String()
 	}
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	if dst, err := netip.ParseAddr(host); err == nil {
@@ -165,6 +171,8 @@ func parseClientLine(line string, local map[netip.Addr]bool) (netip.Addr, string
 		return netip.Addr{}, "", ClientRecentConn{}
 	}
 	c.Target = target
+	c.SourceIP = ip.String()
+	c.SourcePort = addr.Port()
 	return ip, mac, c
 }
 

@@ -1,4 +1,8 @@
 import { icon } from "./icons.js";
+import { mountDnsRules } from "./dns-rules.js";
+import { openDnsQuery, openRouteLab } from "./diagnostics.js";
+import { renderAnalysis, sampleRuntime } from "./analysis.js";
+import { observeNodeHealth, isFreshProbe, openGroupInsights } from "./group-insights.js";
 import { dnsFallback, dnsFormError, nextUpstreamTag, removeUpstream } from "./dns.js";
 import { mountRuleSets } from "./rulesets.js";
 import { renderClients, refreshClients, rememberClientPolicies } from "./clients.js";
@@ -26,6 +30,7 @@ import {
   ROUTING_PRESETS,
   insertRoutingPreset,
   matchNodesForGroup,
+  fixedNodeForGroup,
   estimateHealthCheckLoad,
   parseDurationSeconds,
   buildGroupFilterPreview,
@@ -124,11 +129,14 @@ async function loadBootstrap() {
       const result = cached.get(node.id);
       if (result) measurements.set(node.id, { ...result, uri: node.uri });
     }
-    store.panelVersion = data.panelVersion || store.panelVersion || "v2.2.1";
+    observeNodeHealth(store.state, measurement);
+    store.panelVersion = data.panelVersion || store.panelVersion || "v2.3.0";
     store.updateRepo = data.updateRepo ?? store.state?.updateRepo ?? "";
     store.geoDataStatus = data.geoDataStatus || store.geoDataStatus;
     store.configDae = data.configDae || "";
     store.stats = data.stats || store.stats;
+    store.honkAvailable = Boolean(data.honkAvailable);
+    sampleRuntime(store.stats);
     store.doctor = data.doctor || null;
     store.logs = data.logs || [];
     saveBaseline(Boolean(data.pendingApply));
@@ -213,6 +221,7 @@ function startTelemetryLoop() {
         const coreChanged = store.stats?.coreInstalled !== data.stats.coreInstalled;
         const installFinished = Boolean(store.stats?.coreInstalling) && !data.stats.coreInstalling;
         store.stats = data.stats;
+        sampleRuntime(store.stats);
         chart.push(data.stats.uploadBps, data.stats.downloadBps);
         if ((coreChanged || installFinished) && !modalOpen && !store.dirty) {
           await loadBootstrap();
@@ -309,7 +318,7 @@ function mergePoolFromServerState(serverState, nextConfigDae = "") {
     store.state.clientMeta = normalized.clientMeta;
   }
   rememberServerPool(normalized);
-  reconcileGroupsWithActivePool();
+  warnAboutUnavailablePins();
 }
 
 
@@ -336,7 +345,7 @@ function syncApplyControls() {
   btn.textContent = store.applying ? "应用中…" : "保存并应用";
 }
 
-async function saveState(applyReload = true, candidate = store.state, outbound = "") {
+async function saveState(applyReload = true, candidate = store.state, outbound = "", usageMode = undefined) {
   if (!candidate || store.applying) return false;
   const name = document.getElementById("g-name");
   if (name && !name.reportValidity()) return false;
@@ -352,19 +361,19 @@ async function saveState(applyReload = true, candidate = store.state, outbound =
   }
   store.applying = true;
   syncApplyControls();
-  setApplyStatus(outbound ? "正在切换到「" + outbound + "」，等待 dae 确认…" : "正在校验并应用配置…", "pending");
+  setApplyStatus(usageMode !== undefined ? "正在校验并保存统计设置…" : outbound ? "正在切换到「" + outbound + "」，等待 dae 确认…" : "正在校验并应用配置…", "pending");
   try {
     const res = await apiFetch("/api/v1/state", {
       method: "POST",
       timeoutMs: 145000,
-      body: JSON.stringify({ state: candidate, apply: applyReload, switchOutbound: Boolean(outbound) }),
+      body: JSON.stringify({ state: candidate, apply: applyReload, switchOutbound: Boolean(outbound), usageMode }),
     });
     if (!res.ok) throw new Error(res.error || res.reloadErr || res.message || "配置应用失败");
     store.state = normalizeState(res.state || candidate);
     if (res.configDae) store.configDae = res.configDae;
     if (res.stats) store.stats = res.stats;
     saveBaseline();
-    const message = res.notice || (outbound ? "已切换到「" + outbound + "」" : applyReload ? "配置已应用" : "配置已保存");
+    const message = usageMode !== undefined ? "统计设置已保存。请在概览停止并重新启动 dae 后生效。" : res.notice || (outbound ? "已切换到「" + outbound + "」" : applyReload ? "配置已应用" : "配置已保存");
     setApplyStatus(message, "success");
     toast(message, "success");
     syncHeader();
@@ -441,44 +450,17 @@ function clearPin(group) {
   group.fixedIndex = 0;
 }
 
-function reconcileGroupsWithActivePool() {
-  if (!store.state) return;
-  const active = activeNodes(store.state);
-  const activeIds = new Set(active.map((n) => n.id));
-  const activeTags = new Set(active.map((n) => n.tag));
-  const allNodeTags = new Set((store.state.nodes || []).map((n) => n.tag));
-  const existingSubIds = new Set((store.state.subscriptions || []).map((s) => s.id));
-  const existingSubTags = new Set((store.state.subscriptions || []).map((s) => s.tag));
-  const autoReverted = [];
+// Empty source and manual filters mean "match all" in dae. Keep missing
+// references until the user removes them, and never silently unpin an exit.
+function unavailablePin(group, pool) {
+  return group.policy === "fixed" && (group.pinnedNodeId || group.pinnedNodeTag) && !fixedNodeForGroup(group, pool);
+}
 
-  for (const grp of store.state.groups || []) {
-    if (grp.filter) {
-      if (Array.isArray(grp.filter.subIds) && grp.filter.subIds.length) {
-        grp.filter.subIds = grp.filter.subIds.filter((id) => id === "__manual" || existingSubIds.has(id));
-      }
-      if (Array.isArray(grp.filter.subTags) && grp.filter.subTags.length) {
-        grp.filter.subTags = grp.filter.subTags.filter((tag) => existingSubTags.has(tag));
-      }
-      if (Array.isArray(grp.filter.manualNodeTags) && grp.filter.manualNodeTags.length) {
-        grp.filter.manualNodeTags = grp.filter.manualNodeTags.filter((tag) => allNodeTags.has(tag));
-      }
-    }
-    const hasPinned = Boolean(grp.pinnedNodeId || grp.pinnedNodeTag);
-    const pinStillActive = grp.pinnedNodeId
-      ? activeIds.has(grp.pinnedNodeId)
-      : grp.pinnedNodeTag
-      ? activeTags.has(grp.pinnedNodeTag)
-      : true;
-    if (hasPinned && !pinStillActive) {
-      clearPin(grp);
-      if (grp.policy === "fixed") {
-        grp.policy = "min_moving_avg";
-      }
-      autoReverted.push(grp.name);
-    }
-  }
-  if (autoReverted.length > 0) {
-    toast(`固定节点已移除或停用，策略组「${autoReverted.join("、")}」已自动回退为智能优选`, "info");
+function warnAboutUnavailablePins() {
+  const pool = activeNodes();
+  const affected = store.state.groups.filter(g => g.enabled && unavailablePin(g, pool));
+  if (affected.length) {
+    toast(`策略组「${affected.map(g => g.name).join("、")}」的固定节点不可用或重名，请恢复原节点、重新选择出口或改用自动选择。`, "info");
   }
 }
 
@@ -631,6 +613,9 @@ function renderPage() {
     case "clients":
       renderClients(root, checkDirtyState);
       break;
+    case "analysis":
+      renderAnalysis(root,{openModal,closeModal,saveUsage: (mode) => saveState(false, store.state, "", mode)});
+      break;
     case "proxies":
       renderProxiesAndSubs(root);
       break;
@@ -662,12 +647,8 @@ function getPinnedEndpointsOfOtherGroups(groups, selfIdx, enabledNodes) {
   const pinnedKeys = new Set();
   (groups || []).forEach((grp, idx) => {
     if (idx === selfIdx || !grp?.enabled || grp.policy !== "fixed") return;
-    const matched = matchNodesForGroup(grp, enabledNodes);
-    const pinned = enabledNodes.find((n) =>
-      grp.pinnedNodeId ? n.id === grp.pinnedNodeId : grp.pinnedNodeTag && n.tag === grp.pinnedNodeTag
-    );
-    const candidates = pinned && !matched.some((n) => n.id === pinned.id) ? [pinned, ...matched] : matched;
-    const activeNode = pinned || candidates[grp.fixedIndex || 0];
+    const matched = grp.pinnedNodeId || grp.pinnedNodeTag ? [] : matchNodesForGroup(grp, enabledNodes);
+    const activeNode = fixedNodeForGroup(grp, enabledNodes, matched);
     const ep = nodeEndpointKey(activeNode);
     if (ep) pinnedKeys.add(ep);
   });
@@ -686,12 +667,11 @@ function outboundGroupTraffic(grp) {
   };
 }
 
-function computeGroupTraffic(grp, gIdx, candidates, pinned, isAuto, enabledNodes) {
+function computeGroupTraffic(grp, gIdx, candidates, selected, isAuto, enabledNodes) {
   const epMap = store.stats?.endpointTraffic || {};
   const outbound = outboundGroupTraffic(grp);
   if (!isAuto) {
-    const activeNode = pinned || candidates[grp.fixedIndex || 0];
-    const ep = nodeEndpointKey(activeNode);
+    const ep = nodeEndpointKey(selected);
     const item = (ep && epMap[ep]) || null;
     return {
       downloadBps: outbound?.downloadBps ?? item?.downloadBps ?? 0,
@@ -699,7 +679,7 @@ function computeGroupTraffic(grp, gIdx, candidates, pinned, isAuto, enabledNodes
       totalDownload: outbound?.totalDownload ?? item?.totalDownload ?? 0,
       totalUpload: outbound?.totalUpload ?? item?.totalUpload ?? 0,
       activeConns: outbound?.activeConns ?? item?.activeConns ?? 0,
-      topNode: activeNode || null,
+      topNode: selected,
     };
   }
 
@@ -909,14 +889,13 @@ function renderOverview(root) {
       .map((grp, gIdx) => {
         if (!grp.enabled) return "";
         const matched = matchNodesForGroup(grp, enabledNodes);
-        const pinned = enabledNodes.find((n) => grp.pinnedNodeId ? n.id === grp.pinnedNodeId : grp.pinnedNodeTag && n.tag === grp.pinnedNodeTag);
-        const candidates = pinned && !matched.some((n) => n.id === pinned.id) ? [pinned, ...matched] : matched;
+        const selected = fixedNodeForGroup(grp, enabledNodes, matched);
+        const candidates = selected && !matched.includes(selected) ? [selected, ...matched] : matched;
         const isAuto = grp.policy !== "fixed";
         const bestAuto = [...candidates]
-          .filter((n) => measurement(n)?.alive)
+          .filter((n) => isFreshProbe(measurement(n)))
           .sort((a, b) => measurement(a).latencyMs - measurement(b).latencyMs)[0];
-        const grpTraffic = computeGroupTraffic(grp, gIdx, candidates, pinned, isAuto, enabledNodes);
-        const selected = isAuto ? null : pinned || (!grp.pinnedNodeId && !grp.pinnedNodeTag ? candidates[grp.fixedIndex || 0] : null);
+        const grpTraffic = computeGroupTraffic(grp, gIdx, candidates, selected, isAuto, enabledNodes);
         groupNodes.set(gIdx, { candidates, selected });
         const sources = grp.filter?.subIds || [];
         const sourceLabel = grp.mode === "raw" ? "自定义 DSL"
@@ -948,9 +927,11 @@ function renderOverview(root) {
                 <button class="btn btn-sm" data-grp-auto="${gIdx}" ${isAuto || !matched.length ? "disabled" : ""}>自动选择</button>
               </div>
             </div>
-            <div class="outbound-current">${isAuto
+            <div class="outbound-current"><span>${isAuto
               ? (bestAuto ? "测速参考 · " + escapeHTML(bestAuto.name) : "由 dae 根据策略选择出口")
-              : (selected ? "固定出口 · " + escapeHTML(selected.name) : "固定节点不可用，请选择新节点")}</div>
+              : (selected ? "固定出口 · " + escapeHTML(selected.name) : "固定节点不可用，请选择新节点")}</span>
+              <button class="btn btn-sm btn-subtle" data-insights="${gIdx}">${icon("speed")}健康优选</button>
+            </div>
             ${
               candidates.length === 0
                 ? `<div class="empty-box">该策略组暂无匹配节点，请前往「节点与订阅」添加节点或在「策略组管理」调整筛选规则。</div>`
@@ -1019,6 +1000,27 @@ function renderOverview(root) {
     }
   });
 
+  function pinCandidate(index, id, fromInsights = false) {
+    const node = groupNodes.get(index)?.candidates.find(n => n.id === id);
+    if (st !== store.state || !node || (fromInsights && !isFreshProbe(measurement(node)))) {
+      toast("节点或测速结果已变化，请重新检查候选。", "info");
+      return;
+    }
+    return switchGroup(index, node.name, group => {
+      clearPin(group);
+      group.policy = "fixed";
+      group.pinnedNodeId = node.id;
+      group.pinnedNodeTag = node.tag;
+    });
+  }
+  root.querySelectorAll("[data-insights]").forEach(btn => {
+    const index = Number(btn.dataset.insights);
+    btn.onclick = () => openGroupInsights({
+      state:st, groupIndex:index, openModal, closeModal,
+      onSelect:id => pinCandidate(index, id, true), onProbe:probeNodes
+    });
+  });
+
   root.querySelectorAll("[data-grp-auto]").forEach((btn) => {
     btn.addEventListener("click", () => switchGroup(Number(btn.dataset.grpAuto), "自动选择", (group) => {
       group.policy = "min_moving_avg";
@@ -1084,14 +1086,7 @@ function renderOverview(root) {
     grid.addEventListener("click", event => {
       const card = event.target.closest("[data-pick-id]");
       if (!card || card.getAttribute("aria-pressed") === "true") return;
-      const node = candidates.find(n => n.id === card.dataset.pickId);
-      if (!node) return;
-      switchGroup(index, node.name, group => {
-        clearPin(group);
-        group.policy = "fixed";
-        group.pinnedNodeId = node.id;
-        group.pinnedNodeTag = node.tag;
-      });
+      pinCandidate(index, card.dataset.pickId);
     });
     search?.addEventListener("input", refresh);
     refreshGrid.set(grid, refresh);
@@ -1161,12 +1156,9 @@ function updateOverviewLiveMetrics() {
       const box = document.querySelector(`[data-grp-rate="${gIdx}"]`);
       if (!box) return;
       const matched = matchNodesForGroup(grp, enabledNodes);
-      const pinned = enabledNodes.find((n) =>
-        grp.pinnedNodeId ? n.id === grp.pinnedNodeId : grp.pinnedNodeTag && n.tag === grp.pinnedNodeTag
-      );
-      const candidates = pinned && !matched.some((n) => n.id === pinned.id) ? [pinned, ...matched] : matched;
+      const selected = fixedNodeForGroup(grp, enabledNodes, matched);
       const isAuto = grp.policy !== "fixed";
-      const traffic = computeGroupTraffic(grp, gIdx, candidates, pinned, isAuto, enabledNodes);
+      const traffic = computeGroupTraffic(grp, gIdx, matched, selected, isAuto, enabledNodes);
       box.classList.toggle("is-flowing", (traffic?.downloadBps || 0) + (traffic?.uploadBps || 0) > 0);
       box.innerHTML = renderGroupRateHTML(traffic, isAuto);
     });
@@ -1205,7 +1197,8 @@ async function probeNodes(nodeIds = []) {
   store.probing = true;
   renderPage();
   try {
-    const targets = store.state.nodes.filter(n => !nodeIds.length || nodeIds.includes(n.id));
+    const wanted = new Set(nodeIds);
+    const targets = store.state.nodes.filter(n => !wanted.size || wanted.has(n.id));
     const uris = new Map(targets.map(n => [n.id,n.uri]));
     const res = await apiFetch("/api/v1/nodes/probe", {
       method: "POST", timeoutMs: 5000 + Math.ceil(targets.length / 4) * 10000,
@@ -1213,6 +1206,7 @@ async function probeNodes(nodeIds = []) {
     });
     if (!Array.isArray(res.results)) throw new Error(res.error || "未返回测速结果");
     for (const r of res.results) measurements.set(r.id, {...r, uri: uris.get(r.id)});
+    observeNodeHealth(store.state, measurement);
     toast(`测速完成：${res.results.filter(r => r.alive).length} / ${res.results.length} 个节点响应正常`, "success");
   } catch (err) {
     toast("测速失败: " + err.message, "error");
@@ -1387,7 +1381,7 @@ function renderProxiesAndSubs(root) {
   root.querySelectorAll("[data-sub-tog]").forEach((chk) => {
     chk.addEventListener("change", () => {
       subs[Number(chk.dataset.subTog)].enabled = chk.checked;
-      reconcileGroupsWithActivePool();
+      warnAboutUnavailablePins();
       checkDirtyState();
       renderProxiesAndSubs(root);
     });
@@ -1421,7 +1415,7 @@ function renderProxiesAndSubs(root) {
     btn.addEventListener("click", () => {
       const removed = subs.splice(Number(btn.dataset.subDel), 1)[0];
       if (removed) store.state.nodes = store.state.nodes.filter((n) => n.subId !== removed.id);
-      reconcileGroupsWithActivePool();
+      warnAboutUnavailablePins();
       checkDirtyState();
       renderProxiesAndSubs(root);
     });
@@ -1472,7 +1466,7 @@ function renderProxiesAndSubs(root) {
         const n = byId.get(chk.dataset.ndTog);
         if (n) {
           n.enabled = chk.checked;
-          reconcileGroupsWithActivePool();
+          warnAboutUnavailablePins();
           checkDirtyState();
           renderProxiesAndSubs(root);
         }
@@ -1497,7 +1491,7 @@ function renderProxiesAndSubs(root) {
     batch.querySelectorAll("[data-nd-del]").forEach((btn) => {
       btn.addEventListener("click", () => {
         store.state.nodes = store.state.nodes.filter((x) => x.id !== btn.dataset.ndDel);
-        reconcileGroupsWithActivePool();
+        warnAboutUnavailablePins();
         checkDirtyState();
         renderProxiesAndSubs(root);
       });
@@ -1756,10 +1750,43 @@ function healthNotice(load, current, group) {
   </aside>`;
 }
 
+// Show references that cannot be toggled in the regular source/node list.
+// Legacy tag constraints are independent of IDs and match alongside them.
+function retainedGroupFilters(filter = {}) {
+  const subs = new Map(store.state.subscriptions.map(s => [s.id, s]));
+  const tags = new Set(store.state.subscriptions.filter(s => s.enabled).map(s => s.tag));
+  const nodes = new Set(store.state.nodes.map(n => n.tag));
+  const rows = [];
+  for (const id of filter.subIds || []) {
+    const sub = subs.get(id);
+    if (id !== "__manual" && !sub?.enabled) {
+      rows.push(["subIds", id, sub ? "订阅已停用 · " + (sub.name || sub.tag) : "订阅已移除 · " + id]);
+    }
+  }
+  for (const tag of filter.subTags || []) {
+    rows.push(["subTags", tag, (tags.has(tag) ? "订阅标签 · " : "订阅标签不可用 · ") + tag]);
+  }
+  for (const tag of filter.manualNodeTags || []) {
+    if (!nodes.has(tag)) rows.push(["manualNodeTags", tag, "节点已移除 · " + tag]);
+  }
+  if (!rows.length) return "";
+  return `<div class="field full">
+    <span class="field-label">保留的筛选条件</span>
+    <div class="chips">${rows.map(([key, value, label]) => `
+      <button type="button" class="chip-btn active" data-g-remove-filter="${key}" data-value="${escapeHTML(value)}"
+        aria-label="移除筛选条件 ${escapeHTML(label)}" style="overflow-wrap:anywhere;max-width:100%">${escapeHTML(label)} ×</button>`).join("")}</div>
+    <span class="field-hint">点击标签可移除限制。清空所有条件后，将匹配全部启用节点。</span>
+  </div>`;
+}
+
 function renderGroups(root) {
   const groups = store.state.groups || [];
   if (store.selectedGroupIdx >= groups.length) store.selectedGroupIdx = 0;
   const g = groups[store.selectedGroupIdx];
+  // An in-flight subscription refresh can redraw this editor while typing.
+  const sameGroup = root.querySelector(".group-nav-item.active")?.dataset.gNav === String(store.selectedGroupIdx);
+  const focused = sameGroup && root.querySelector(".group-layout :is(input, textarea):focus");
+  const draft = focused && { id: focused.id, value: focused.value, start: focused.selectionStart, end: focused.selectionEnd };
   const pool = activeNodes();
   const load = estimateHealthCheckLoad(store.state, pool);
   const details = new Map(load.groups.map(item => [item.index, item]));
@@ -1807,7 +1834,7 @@ function renderGroups(root) {
 
           <div class="form-grid">
             <div class="field">
-              <label class="field-label">策略组名称 (英文标识)</label>
+              <label class="field-label" for="g-name">策略组名称 (英文标识)</label>
               <input id="g-name" class="input mono" value="${escapeHTML(g.name)}" />
             </div>
             <div class="field">
@@ -1826,12 +1853,15 @@ function renderGroups(root) {
             </div>
           </div>
 
+          ${unavailablePin(g, pool) ? `<div class="health-notice" role="status">
+            固定节点不可用或重名。请在「概览与选路」重新选择节点，或修改上方选路方式解除固定。
+          </div>` : ""}
           ${
             g.mode === "raw"
               ? `
             <div class="field full">
               <label class="field-label">原生 filter 表达式</label>
-              <textarea id="g-raw" class="code-area" style="min-height:140px;">${escapeHTML(g.rawFilterDsl || dslPreview)}</textarea>
+                <textarea id="g-raw" class="code-area" style="min-height:140px;">${escapeHTML(g.rawFilterDsl ?? "")}</textarea>
             </div>`
               : `
             <div class="field full">
@@ -1846,6 +1876,7 @@ function renderGroups(root) {
                 }).join("")}
               </div>
             </div>
+            ${retainedGroupFilters(g.filter || {})}
 
             <div class="form-grid">
               <div class="field">
@@ -1944,7 +1975,8 @@ function renderGroups(root) {
   root.querySelector("#g-mode-smart")?.addEventListener("click", () => { g.mode = "smart"; checkDirtyState(); renderGroups(root); });
   root.querySelector("#g-mode-raw")?.addEventListener("click", () => {
     if (g.mode === "raw") return;
-    const preview = buildGroupFilterPreview(g, pool, store.state.subscriptions);
+    // Convert the candidate pool, not the temporary fixed-node override.
+    const preview = buildGroupFilterPreview({ ...g, policy: "min_moving_avg" }, pool, store.state.subscriptions);
     if (!g.rawFilterDsl || (g.rawFilterDsl !== preview && window.confirm("使用当前筛选条件重新生成 Filter DSL？取消将保留之前的源码。"))) {
       g.rawFilterDsl = preview;
     }
@@ -1956,15 +1988,18 @@ function renderGroups(root) {
   name.addEventListener("input", () => {
     const next = name.value.trim();
     const error = !next ? "请输入策略组名称"
+      : next !== g.name && !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(next) ? "请以英文字母或下划线开头，仅使用英文字母、数字、下划线和连字符"
       : ["direct", "must_direct", "block"].includes(next) ? `「${next}」为系统保留出站名，请使用其他名称`
       : groups.some(other => other !== g && other.name === next) ? `已存在同名策略组「${next}」` : "";
     name.setCustomValidity(error);
     if (next !== g.name) syncDirtyUI(true);
     else checkDirtyState();
   });
-  name.addEventListener("change", () => {
+  // A restored value may not generate a native change event before Ctrl+S.
+  name.addEventListener("blur", () => {
     if (!name.checkValidity()) return toast(name.validationMessage, "error");
     const next = name.value.trim();
+    if (next === g.name) return;
     reassignGroupReferences(store.state, g.name, next);
     g.name = name.value = next;
     root.querySelector(".group-nav-item.active .mono").textContent = next;
@@ -1980,7 +2015,11 @@ function renderGroups(root) {
   root.querySelector("#g-raw")?.addEventListener("input", (e) => { g.rawFilterDsl = e.target.value; updatePreview(); });
   root.querySelectorAll("[data-g-source]").forEach(b => b.onclick = () => {
     g.filter.subIds = toggleItem(g.filter.subIds || [], b.dataset.gSource);
-    g.filter.subTags = [];
+    checkDirtyState(); renderGroups(root);
+  });
+  root.querySelectorAll("[data-g-remove-filter]").forEach(b => b.onclick = () => {
+    const key = b.dataset.gRemoveFilter;
+    g.filter[key] = g.filter[key].filter(value => value !== b.dataset.value);
     checkDirtyState(); renderGroups(root);
   });
   root.querySelectorAll("[data-g-reg]").forEach((b) => {
@@ -2003,6 +2042,15 @@ function renderGroups(root) {
       g.filter[key] = splitCSV(input.value);
       updatePreview();
     });
+  }
+  if (draft) {
+    const field = document.getElementById(draft.id);
+    if (field) {
+      field.value = draft.value;
+      if (field === name) field.dispatchEvent(new Event("input"));
+      field.focus({ preventScroll: true });
+      field.setSelectionRange(draft.start, draft.end);
+    }
   }
 }
 
@@ -2160,13 +2208,13 @@ function openDeleteGroupModal(groupIdx, root) {
         : `<div style="background:var(--warn-bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:11px 14px;font-size:15px;line-height:1.65;">
              检测到 <strong>${totalCount}</strong> 项关联规则正在使用策略组 <code class="mono">${escapeHTML(g.name)}</code>。确认删除后，这些规则将自动迁移至默认出口 <code class="mono">${escapeHTML(defaultTarget)}</code>：
            </div>
-           <div style="max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;background:var(--bg-subtle);">
+           <div class="group-migrations">
              ${listItemsHTML}
            </div>`,
     footerHTML: `
       <button class="btn" id="m-del-cancel">取消</button>
       <button class="btn btn-primary" id="m-del-ok">${
-        totalCount > 0 ? `确认删除并转到「${escapeHTML(defaultTarget)}」` : "确认删除"
+        totalCount > 0 ? "确认删除并迁移" : "确认删除"
       }</button>
     `,
     onMount(box) {
@@ -2258,6 +2306,7 @@ function renderRules(root) {
           <button class="seg-tab ${rt.mode === "dsl" ? "active" : ""}" id="rt-dsl">DSL 源码</button>
         </div>
         <button class="btn btn-sm" id="rt-btn-geodata" title="更新 geoip.dat / geosite.dat 分流数据库">Geo 数据库</button>
+        <button class="btn btn-sm" id="rt-trace">${icon("route")}分流模拟</button>
         ${rt.mode !== "dsl" ? `<button class="btn btn-sm btn-primary" id="rt-add">${icon("plus")}新增规则</button>` : ""}
       </div>
     </div>
@@ -2373,6 +2422,7 @@ function renderRules(root) {
       rt.fallback = res.fallback || rt.fallback;
     }, () => renderRules(root));
 
+  root.querySelector("#rt-trace").onclick = () => openRouteLab({openModal, closeModal});
   root.querySelector("#rt-add")?.addEventListener("click", () => openRuleModal(null, -1));
   root.querySelector("#rt-btn-geodata")?.addEventListener("click", () => {
     store.systemSubTab = "logs";
@@ -2424,7 +2474,7 @@ function renderRules(root) {
 }
 
 function openRuleModal(existing, idx) {
-  const outbounds = ["direct", "must_direct", "block", ...store.state.groups.map((g) => g.name)];
+  const outbounds = ["direct", "must_direct", "block", ...store.state.groups.filter(g => g.enabled !== false).map(g => g.name)];
   const rule = existing
     ? JSON.parse(JSON.stringify(existing))
     : {
@@ -2433,7 +2483,7 @@ function openRuleModal(existing, idx) {
         name: "",
         category: "custom",
         conditions: [{ negate: false, field: "domain", value: "suffix:example.com" }],
-        outbound: store.state.groups[0]?.name || "direct",
+        outbound: store.state.groups.find(g => g.enabled !== false)?.name || "direct",
       };
   const isRawRule = Boolean(rule.rawExpr && (!rule.conditions || rule.conditions.length === 0));
   if (!isRawRule && !rule.conditions?.length) {
@@ -2444,16 +2494,17 @@ function openRuleModal(existing, idx) {
     (rule.conditions || [])
       .map(
         (c, i) => `
-        <div style="display:flex;gap:8px;margin-bottom:8px;">
-          <select class="select" style="width:90px;" data-c-neg="${i}">
+        <div class="rule-condition">
+          <select class="select" aria-label="第 ${i+1} 个条件的匹配方式" data-c-neg="${i}">
             <option value="false" ${!c.negate ? "selected" : ""}>匹配</option>
             <option value="true" ${c.negate ? "selected" : ""}>非 (!)</option>
           </select>
-          <select class="select" style="width:170px;" data-c-f="${i}">
+          <select class="select" aria-label="第 ${i+1} 个条件的类型" data-c-f="${i}">
+            ${!ROUTING_FIELDS.some(f => f.value === c.field) ? `<option selected value="${escapeHTML(c.field)}">${escapeHTML(c.field)}</option>` : ""}
             ${ROUTING_FIELDS.map((f) => `<option value="${f.value}" ${c.field === f.value ? "selected" : ""}>${f.label}</option>`).join("")}
           </select>
-          <input class="input mono" style="flex:1;" data-c-v="${i}" value="${escapeHTML(c.value)}" placeholder="geosite:cn 或 1.1.1.1/32" />
-          ${rule.conditions.length > 1 ? `<button type="button" class="btn btn-danger-text" data-c-rm="${i}">✕</button>` : ""}
+          <input class="input mono" aria-label="第 ${i+1} 个条件的值" data-c-v="${i}" required value="${escapeHTML(c.value)}" placeholder="geosite:cn 或 1.1.1.1/32" />
+          ${rule.conditions.length > 1 ? `<button type="button" class="btn btn-danger-text" aria-label="删除第 ${i+1} 个条件" data-c-rm="${i}">✕</button>` : ""}
         </div>`
       )
       .join("");
@@ -2512,6 +2563,13 @@ function openRuleModal(existing, idx) {
       }
       box.querySelector("#m-c")?.addEventListener("click", closeModal);
       box.querySelector("#m-s")?.addEventListener("click", () => {
+        for (const field of box.querySelectorAll("[data-c-v], #m-r-raw")) {
+          field.setCustomValidity(field.value.trim() ? "" : "请填写匹配条件或删除该项");
+          if (!field.reportValidity()) {
+            field.addEventListener("input", () => field.setCustomValidity(""), { once: true });
+            return;
+          }
+        }
         rule.outbound = box.querySelector("#m-r-ob").value;
         rule.name = box.querySelector("#m-r-name").value.trim();
         if (isRawRule) {
@@ -2680,6 +2738,7 @@ function renderSysNetDNS(container) {
       <div class="panel panel-pad dns-panel">
         <div class="dns-heading">
           <span class="panel-title">DNS 上游与分流</span>
+          <button class="btn btn-sm" id="dns-query">${icon("traffic")}DNS 查询</button>
           <div class="seg-tabs">
             <button class="seg-tab ${dns.mode !== "dsl" ? "active" : ""}" id="dns-m-vis">表单模式</button>
             <button class="seg-tab ${dns.mode === "dsl" ? "active" : ""}" id="dns-m-dsl">DSL 源码</button>
@@ -2702,10 +2761,12 @@ function renderSysNetDNS(container) {
                 <input id="dns-bind" class="input mono" value="${escapeHTML(dns.bind || "")}" placeholder="127.0.0.1:15353" />
               </div>
               <div class="field">
-                <label class="field-label" for="dns-fb">默认兜底上游</label>
+                <label class="field-label" for="dns-fb">请求兜底</label>
                 <select id="dns-fb" class="select mono">
-                  ${!dns.upstreams.some(u => u.tag === fallback)
-                    ? `<option value="${escapeHTML(fallback)}" selected>${escapeHTML(fallback)}${["asis", "reject"].includes(fallback) ? "" : "（上游不存在）"}</option>`
+                  ${["asis", "reject"].filter(tag => !dns.upstreams.some(u => u.tag === tag)).map(tag =>
+                    `<option value="${tag}" ${tag === fallback ? "selected" : ""}>${tag}</option>`).join("")}
+                  ${!["asis", "reject"].includes(fallback) && !dns.upstreams.some(u => u.tag === fallback)
+                    ? `<option value="${escapeHTML(fallback)}" selected>${escapeHTML(fallback)}（上游不存在）</option>`
                     : ""}
                   ${dns.upstreams.map(u => `<option value="${escapeHTML(u.tag)}" ${fallback === u.tag ? "selected" : ""}>${escapeHTML(u.tag)} (${escapeHTML(u.url)})</option>`).join("")}
                 </select>
@@ -2727,62 +2788,7 @@ function renderSysNetDNS(container) {
               </div>
             </div>
 
-            <div class="field">
-              <label class="field-label">DNS 请求分流规则</label>
-              <div class="table-wrap" style="border:1px solid var(--border);border-radius:7px;">
-                <table class="data-table">
-                  <thead><tr><th style="width:52px;">启用</th><th>匹配条件</th><th>目标上游</th></tr></thead>
-                  <tbody>
-                    ${managedAAAA ? `<tr><td><span title="由「日志与体检」的 IPv6 策略控制">自动</span></td><td class="mono">${escapeHTML(aaaaExpr)}</td><td class="mono">reject</td></tr>` : ""}
-                    ${(dns.requestRules || [])
-                      .map(
-                        (r, idx) => `
-                        <tr class="${r.enabled !== false ? "" : "row-disabled"}">
-                          <td>
-                            <label class="toggle">
-                              <input type="checkbox" aria-label="启用第 ${idx + 1} 条 DNS 请求规则" data-dreq-tog="${idx}" ${r.enabled !== false ? "checked" : ""}/>
-                              <span class="toggle-slider"></span>
-                            </label>
-                          </td>
-                          <td class="mono">${escapeHTML(r.expr)}</td>
-                          <td class="mono">${escapeHTML(r.target)}</td>
-                        </tr>`
-                      )
-                      .join("")}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-
-            ${
-              (dns.responseRules || []).length > 0
-                ? `<div class="field">
-                     <label class="field-label">DNS 响应过滤规则</label>
-                     <div class="table-wrap" style="border:1px solid var(--border);border-radius:7px;">
-                       <table class="data-table">
-                         <thead><tr><th style="width:52px;">启用</th><th>匹配条件</th><th>处理动作</th></tr></thead>
-                         <tbody>
-                           ${(dns.responseRules || [])
-                             .map(
-                               (r, idx) => `
-                               <tr class="${r.enabled !== false ? "" : "row-disabled"}">
-                                 <td>
-                                   <label class="toggle">
-                                     <input type="checkbox" aria-label="启用第 ${idx + 1} 条 DNS 响应规则" data-dresp-tog="${idx}" ${r.enabled !== false ? "checked" : ""}/>
-                                     <span class="toggle-slider"></span>
-                                   </label>
-                                 </td>
-                                 <td class="mono">${escapeHTML(r.expr)}</td>
-                                 <td class="mono">${escapeHTML(r.target)}</td>
-                               </tr>`
-                             )
-                             .join("")}
-                         </tbody>
-                       </table>
-                     </div>
-                   </div>`
-                : ""
-            }`
+            <div class="dns-routing" id="dns-routing"></div>`
         }
       </div>
     </div>
@@ -2872,6 +2878,7 @@ function renderSysNetDNS(container) {
     }
   });
 
+  container.querySelector("#dns-query").onclick = () => openDnsQuery({openModal, closeModal});
   bindDslEditor(container.querySelector("#dns-raw-txt"), container.querySelectorAll("#dns-m-vis, #dns-parse-back"),
     dns, "/api/v1/dns/parse-dsl", res => {
       if (!res.dns?.upstreams?.length) throw new Error("未识别到 DNS 上游，请检查 upstream 配置");
@@ -2912,11 +2919,8 @@ function renderSysNetDNS(container) {
   container.querySelectorAll("[data-up-rm]").forEach((b) => {
     b.addEventListener("click", () => openDeleteDnsUpstreamModal(Number(b.dataset.upRm), container));
   });
-  container.querySelectorAll("[data-dreq-tog]").forEach((c) => {
-    c.addEventListener("change", () => { dns.requestRules[Number(c.dataset.dreqTog)].enabled = c.checked; checkDirtyState(); renderSysNetDNS(container); });
-  });
-  container.querySelectorAll("[data-dresp-tog]").forEach((c) => {
-    c.addEventListener("change", () => { dns.responseRules[Number(c.dataset.drespTog)].enabled = c.checked; checkDirtyState(); renderSysNetDNS(container); });
+  mountDnsRules(container.querySelector("#dns-routing"), dns, {
+    openModal, closeModal, changed: checkDirtyState, managedAAAA: managedAAAA ? aaaaExpr : "",
   });
   container.querySelector("#dns-add-up")?.addEventListener("click", () => {
     // Keep an implicit fallback pointing at the same server after appending.
@@ -2971,16 +2975,22 @@ function openDeleteDnsUpstreamModal(upIdx, container) {
 }
 
 async function renderSysConfigFile(container) {
-  // Pure read-only render preview — never mutates state.json or /etc/dae/config.dae on tab view
+  // An old generated configuration is not a valid preview of the current form.
+  let previewError = "", outboundError = "";
   try {
     const syncRes = await apiFetch("/api/v1/config/render", {
       method: "POST",
       body: JSON.stringify({ state: store.state }),
     });
-    if (container.isConnected && syncRes.configDae) store.configDae = syncRes.configDae;
-  } catch (_) {}
+    if (syncRes.ok === false || !syncRes.configDae) throw new Error(syncRes.error || "服务器未返回配置");
+    if (container.isConnected) store.configDae = syncRes.configDae;
+    outboundError = syncRes.outboundErr || "";
+  } catch (err) {
+    previewError = err.message;
+  }
   if (!container.isConnected || store.activeTab !== "system" || store.systemSubTab !== "configfile") return;
 
+  const canEdit = !previewError || rawDraft !== null;
   const snaps = store.state.snapshots || [];
   const isZeroNodeDirect = Boolean(store.state.directWithoutNodes && activeNodes(store.state).length === 0);
 
@@ -2989,23 +2999,28 @@ async function renderSysConfigFile(container) {
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
         <div>
           <div class="panel-title">原生 /etc/dae/config.dae 在线编辑</div>
-          <div class="panel-desc">可直接修改下方完整配置文件并点击「解析并热重载」，所有更改将双向同步回可视化表单</div>
+          <div class="panel-desc">应用源码会更新表单并重载内核。自定义参数请先下载备份。</div>
         </div>
         <div class="toolbar">
           <button class="btn btn-sm btn-danger-text" id="cfg-btn-reset">恢复默认设置</button>
-          <button class="btn btn-sm" id="cfg-btn-snap">保存为备份快照</button>
-          <button class="btn btn-sm ${rawDraft === null ? "hidden" : ""}" id="cfg-btn-discard">撤销源码修改</button>
+          <button class="btn btn-sm" id="cfg-btn-snap" title="仅备份服务器已保存的配置，不含未提交的草稿">备份已保存配置</button>
+          ${canEdit ? `<button class="btn btn-sm ${rawDraft === null ? "hidden" : ""}" id="cfg-btn-discard">撤销源码修改</button>
           <button class="btn btn-sm" id="cfg-btn-copy">复制</button>
           <button class="btn btn-sm" id="cfg-btn-dl">下载 .dae</button>
-          <button class="btn btn-sm btn-primary" id="cfg-btn-apply-raw">解析并热重载</button>
+          <button class="btn btn-sm btn-primary" id="cfg-btn-apply-raw">解析并热重载</button>` : ""}
         </div>
       </div>
+      ${previewError ? `<div class="health-notice" role="alert">
+        生成配置预览失败，${escapeHTML(previewError)}。${canEdit ? "下方为尚未应用的源码草稿。" : ""}
+        <button class="btn btn-sm" id="cfg-retry">重新生成</button>
+      </div>` : ""}
+      ${outboundError ? `<div class="health-notice" role="alert">${escapeHTML(outboundError)}</div>` : ""}
       ${
         isZeroNodeDirect
           ? `<div class="info-banner">当前尚无可用代理节点，运行中的 <code class="mono">config.dae</code> 已自动切换为安全直连回退配置；您预设的完整策略组与分流规则模板已安全保留，导入节点并点击「保存并应用」后将自动恢复完整分流。</div>`
           : ""
       }
-      <textarea id="cfg-raw-editor" class="code-area mono" style="min-height:440px;">${escapeHTML(rawDraft ?? store.configDae)}</textarea>
+      ${canEdit ? `<textarea id="cfg-raw-editor" class="code-area mono" style="min-height:440px;">${escapeHTML(rawDraft ?? store.configDae)}</textarea>` : ""}
     </div>
 
     ${
@@ -3013,7 +3028,7 @@ async function renderSysConfigFile(container) {
         ? `<div class="panel">
             <div class="panel-head"><span class="panel-title">配置备份快照 (${snaps.length})</span></div>
             <div class="table-wrap">
-              <table class="data-table">
+              <table class="data-table snapshots-table">
                 <thead><tr><th>快照名称</th><th>创建时间</th><th style="text-align:right;">操作</th></tr></thead>
                 <tbody>
                   ${snaps
@@ -3037,6 +3052,10 @@ async function renderSysConfigFile(container) {
     }
   `;
 
+  container.querySelector("#cfg-retry")?.addEventListener("click", event => {
+    event.currentTarget.disabled = true;
+    renderSysConfigFile(container);
+  });
   container.querySelector("#cfg-btn-copy")?.addEventListener("click", async () => {
     const ok = await copyTextSafe(container.querySelector("#cfg-raw-editor").value);
     toast(ok ? "已复制配置文件内容" : "复制失败，请手动全选复制", ok ? "success" : "error");
@@ -3054,6 +3073,8 @@ async function renderSysConfigFile(container) {
     openResetDefaultsModal();
   });
   container.querySelector("#cfg-btn-snap")?.addEventListener("click", async () => {
+    if ((rawDraft !== null || configurationSnapshot(store.state) !== savedSnapshot) &&
+        !window.confirm("快照仅包含服务器上已保存的配置，不含本页的草稿。继续备份？")) return;
     const snapBtn = container.querySelector("#cfg-btn-snap");
     snapBtn.disabled = true;
     try {
@@ -3073,12 +3094,12 @@ async function renderSysConfigFile(container) {
   });
   const rawEditor = container.querySelector("#cfg-raw-editor");
   const discard = container.querySelector("#cfg-btn-discard");
-  rawEditor.addEventListener("input", () => {
-    rawDraft = rawEditor.value === store.configDae ? null : rawEditor.value;
+  rawEditor?.addEventListener("input", () => {
+    rawDraft = !previewError && rawEditor.value === store.configDae ? null : rawEditor.value;
     discard.classList.toggle("hidden", rawDraft === null);
     checkDirtyState();
   });
-  discard.addEventListener("click", () => {
+  discard?.addEventListener("click", () => {
     if (!window.confirm("撤销尚未应用的 config.dae 源码修改？表单中的修改会保留。")) return;
     rawDraft = null;
     checkDirtyState();
@@ -3731,9 +3752,9 @@ function renderSysLogs(container) {
           <div>
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="panel-title">DaeStudio 面板更新</span>
-              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.2.1")}</span>
+              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.3.0")}</span>
             </div>
-            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.2.1")} · 支持在线检测与 SHA-256 校验升级</div>
+            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.3.0")} · 支持在线检测与 SHA-256 校验升级</div>
           </div>
           <div class="toolbar">
             <a id="panel-release-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">发行说明</a>
@@ -4017,7 +4038,9 @@ function openModal({ title, bodyHTML, footerHTML, onMount, locked = false }) {
   app.inert = true;
   modalLocked = Boolean(locked);
   document.getElementById("modal-title").textContent = title;
-  document.getElementById("modal-body").innerHTML = bodyHTML;
+  const body = document.getElementById("modal-body");
+  body.innerHTML = bodyHTML;
+  body.scrollTop = 0;
   document.getElementById("modal-footer").innerHTML = footerHTML || "";
   document.getElementById("modal-close")?.classList.toggle("hidden", modalLocked);
   document.getElementById("modal-overlay").classList.remove("hidden");

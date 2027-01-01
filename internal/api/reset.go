@@ -33,6 +33,7 @@ func pruneResetBackups(dir string, keep int) {
 func resetDefaults(previous model.AppState) model.AppState {
 	next := model.ProductionDefaults()
 	next.Auth = previous.Auth
+	next.UsageMode = previous.UsageMode
 	next.UpdateRepo = previous.UpdateRepo
 	next.GeoData = previous.GeoData
 	next.RuleSets = previous.RuleSets
@@ -40,7 +41,7 @@ func resetDefaults(previous model.AppState) model.AppState {
 	next.Global.LanInterfaces = append([]string(nil), previous.Global.LanInterfaces...)
 	next.Subscriptions = []model.Subscription{}
 	next.Nodes = []model.Node{}
-	next.Snapshots = previous.Clone().Snapshots
+	next.Snapshots = previous.Snapshots
 	next.DNS.Bind = previous.DNS.Bind
 	return next
 }
@@ -63,10 +64,7 @@ func (s *Server) handleResetDefaults(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "创建恢复备份失败: " + err.Error()})
 		return
 	}
-	stateBytes, err := json.MarshalIndent(previous, "", "  ")
-	if err == nil {
-		err = daemon.WritePrivateFile(filepath.Join(backup, "state.json"), stateBytes)
-	}
+	err = writePanelState(filepath.Join(backup, "state.json"), previous)
 	var config []byte
 	if err == nil {
 		var cfgErr error
@@ -84,7 +82,7 @@ func (s *Server) handleResetDefaults(w http.ResponseWriter, r *http.Request) {
 	}
 
 	next := resetDefaults(previous)
-	snapshotState := previous.Clone()
+	snapshotState := previous
 	snapshotState.Auth = model.AuthConfig{}
 	snapshotState.Snapshots = nil
 	snapshotBytes, _ := json.Marshal(snapshotState)
@@ -93,10 +91,7 @@ func (s *Server) handleResetDefaults(w http.ResponseWriter, r *http.Request) {
 		Name: "恢复默认设置前", CreatedAt: time.Now().Format(time.RFC3339),
 		ConfigDAE: string(config), StateJSON: string(snapshotBytes),
 	}
-	next.Snapshots = append([]model.Snapshot{snapshot}, next.Snapshots...)
-	if len(next.Snapshots) > 20 {
-		next.Snapshots = next.Snapshots[:20]
-	}
+	next.Snapshots = prependSnapshot(snapshot, next.Snapshots)
 	if s.saveCandidate(w, next, s.mgr.Stats().Running, false) {
 		pruneResetBackups(dataDir, 3)
 	}

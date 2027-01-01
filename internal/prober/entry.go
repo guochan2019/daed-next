@@ -218,6 +218,16 @@ func probeEntry(parent context.Context, n model.Node, timeout time.Duration, mar
 }
 
 func probeResolved(ctx context.Context, n model.Node, ips []netip.Addr, dialer *net.Dialer, base Result) Result {
+	switch strings.ToLower(strings.TrimSpace(n.Protocol)) {
+	case "hysteria", "hysteria2", "hy2", "tuic", "juicity":
+		// Keep QUIC probes sequential to avoid extra datagrams.
+	default:
+		if len(ips) > 1 {
+			return raceAddresses(ctx, ips, base, func(attempt context.Context, ip netip.Addr, timeout time.Duration) Result {
+				return probeAddress(attempt, n, ip, timeout, dialer, base)
+			})
+		}
+	}
 	deadline, _ := ctx.Deadline()
 	result := base
 	for i, ip := range ips {

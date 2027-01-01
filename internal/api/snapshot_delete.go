@@ -3,6 +3,8 @@ package api
 import (
 	"net/http"
 	"strings"
+
+	"daed-next/internal/model"
 )
 
 func (s *Server) handleDeleteSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -26,12 +28,15 @@ func (s *Server) handleDeleteSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]any{"ok": false, "error": "快照不存在或已删除"})
 		return
 	}
-	previous := s.state.Clone()
-	s.state.Snapshots = append(s.state.Snapshots[:index:index], s.state.Snapshots[index+1:]...)
+	previous := s.state.Snapshots
+	kept := make([]model.Snapshot, len(previous)-1)
+	copy(kept, previous[:index])
+	copy(kept[index:], previous[index+1:])
+	s.state.Snapshots = kept
 	if err := s.persistStateUnlocked(); err != nil {
-		s.state = previous
+		s.state.Snapshots = previous
 		writeJSON(w, 500, map[string]any{"ok": false, "error": "删除快照保存失败: " + err.Error()})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "snapshots": clientState(s.state).Snapshots, "revision": s.state.Revision})
+	writeJSON(w, 200, map[string]any{"ok": true, "snapshots": snapshotList(s.state.Snapshots), "revision": s.state.Revision})
 }

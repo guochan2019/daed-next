@@ -25,11 +25,17 @@ jobs:
         with:
           go-version: "1.27.5"
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Test and vet
         run: |
           go test -race ./...
           go vet ./...
-          node --test tests/clients.test.mjs tests/store.test.mjs tests/dns.test.mjs tests/routing.test.mjs
+          node --test tests/clients.test.mjs tests/store.test.mjs tests/dns.test.mjs tests/routing.test.mjs tests/diagnostics.test.mjs tests/usage.test.mjs
+          python3 tests/test_suite.py
+          python3 -m unittest discover -s tests -p 'test_preview_usage.py' -v
 
       - name: Cross-compile binaries & package installers
         env:
@@ -75,9 +81,8 @@ jobs:
             scripts/install.sh
             scripts/uninstall.sh
           body: |
-            基于上游 DaeStudio 的下游构建，功能与上游一致，仅追加以下补丁：
+            基于上游 DaeStudio（v2.2.2）的下游构建，版本号独立编排。
 
-            - 手动添加的私网 / CGNAT（Tailscale `100.64/10`）节点可参与入口测速；订阅节点仍拒绝，回环 / 链路本地 / 组播始终拒绝
-            - 私网 / CGNAT 目标不再触发 `<2ms` 的“疑似透明代理拦截”判定
+            保留下游补丁 D1–D6、D8、D9；暂不启用上游出口统计入口（D10），避免覆盖本机 9527 native API；不自动构建可选 usage-core（D11）。
 
-            安装包与 `SHA256SUMS` 均在本页；版本号沿用上游，便于对照同步。
+            安装包与 `SHA256SUMS` 均在本页。

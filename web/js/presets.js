@@ -444,6 +444,20 @@ export function parseDurationSeconds(raw) {
   return Number.isFinite(seconds) ? seconds : 0;
 }
 
+// Match the compiler's selectedNode: an explicit ID takes precedence over a
+// legacy tag. Missing or ambiguous pins must not select the first candidate.
+export function fixedNodeForGroup(group, pool, candidates = []) {
+  if (group.policy !== "fixed") return null;
+  if (!group.pinnedNodeId && !group.pinnedNodeTag) return candidates[group.fixedIndex || 0] ?? null;
+  let selected = null;
+  for (const n of pool) {
+    if (n.enabled === false || (group.pinnedNodeId ? n.id !== group.pinnedNodeId : n.tag !== group.pinnedNodeTag)) continue;
+    if (selected) return null;
+    selected = n;
+  }
+  return selected;
+}
+
 export function estimateHealthCheckLoad(state, pool = []) {
   const globalInterval = state.global?.checkInterval || "300s";
   const groups = [];
@@ -460,9 +474,7 @@ export function estimateHealthCheckLoad(state, pool = []) {
     const custom = group.mode === "raw" && group.rawFilterDsl?.trim();
     let count = null;
     if (pinned) {
-      const hits = pool.filter(n => n.enabled !== false &&
-        (group.pinnedNodeId ? n.id === group.pinnedNodeId : n.tag === group.pinnedNodeTag));
-      if (hits.length === 1) count = 1;
+      if (fixedNodeForGroup(group, pool)) count = 1;
     } else if (!custom) {
       count = matchNodesForGroup(group, pool).length;
     }
@@ -568,17 +580,10 @@ export function buildGroupFilterPreview(group, activeNodes = [], subs = []) {
   if (!group) return "";
   const aliases = computeNodeAliases(activeNodes);
   if (group.policy === "fixed" && (group.pinnedNodeId || group.pinnedNodeTag)) {
-    const idx = (activeNodes || []).findIndex((n) =>
-      group.pinnedNodeId ? n.id === group.pinnedNodeId : n.tag === group.pinnedNodeTag
-    );
-    if (idx >= 0) {
-      return `filter: name(${aliases[idx]})`;
-    }
-    if (group.pinnedNodeTag) {
-      return `filter: name(${group.pinnedNodeTag})`;
-    }
+    const selected = fixedNodeForGroup(group, activeNodes);
+    return selected ? `filter: name(${aliases[activeNodes.indexOf(selected)]})` : "filter: name(regex: '^$')";
   }
-  if (group.mode === "raw") return group.rawFilterDsl || "";
+  if (group.mode === "raw" && group.rawFilterDsl?.trim()) return group.rawFilterDsl;
   const selected = new Set(matchNodesForGroup(group, activeNodes));
   const names = activeNodes.flatMap((n,i)=>selected.has(n)?[aliases[i]]:[]);
   if (!names.length) return "filter: name(regex: '^$')";

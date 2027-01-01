@@ -6,7 +6,9 @@
   <title>DaeStudio · dae 控制中心</title>
   <link rel="icon" href="/img/skybyte-s.png" />
   <link rel="stylesheet" href="/css/app.css" />
+  <link rel="stylesheet" href="/css/diagnostics.css" />
   <link rel="stylesheet" href="/css/glass.css" />
+  <link rel="stylesheet" href="/css/usage.css" />
 </head>
 <body class="daestudio-root" data-glass="off" data-theme="light">
   <script src="/js/appearance.js"></script>
@@ -36,6 +38,10 @@
           <span>终端设备</span>
           <span id="badge-clients" class="nav-badge">—</span>
         </button>
+        <button class="nav-btn" data-tab="analysis">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 3v18h18M6 15l5-6 4 4 6-8M16 5h5v5"/></svg>
+          <span>运行分析</span>
+        </button>
         <div class="nav-caption">代理配置</div>
         <button class="nav-btn" data-tab="proxies">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>
@@ -62,7 +68,7 @@
       <div class="sidebar-foot">
         <div class="foot-row">
           <span class="text-muted">面板版本</span>
-          <button id="side-panel-ver" type="button" class="tag tag-primary mono ver-pill-btn" title="点击查看面板版本与检测更新">v2.2.1</button>
+          <button id="side-panel-ver" type="button" class="tag tag-primary mono ver-pill-btn" title="点击查看面板版本与检测更新">v2.3.0</button>
         </div>
         <div class="foot-row">
           <span class="text-muted">核心版本</span>

@@ -4,6 +4,9 @@
 
 功能与上游一致，并维护以下下游补丁（完整清单见 `docs/DOWNSTREAM.md`）：
 
+- 暂不启用上游“出口统计”入口，保留 D3/D9 使用的本机 9527 native API；同步上游 v2.2.x 时避免两个 `api { }` 块互相覆盖（D10）
+- 下游 release 不自动构建可选 `usage-core`，继续使用标准 `dae` 内核（D11）
+
 - 手动添加的私网 / CGNAT（Tailscale `100.64/10`）节点可参与面板测速；订阅节点仍拒绝，回环 / 链路本地 / 组播始终拒绝
 - 私网 / CGNAT 目标不再触发 `<2ms` 的“疑似透明代理拦截”判定
 - systemd 安装分支为 dae 增加文件日志，配合 `debug` 级别让「终端设备」在 LXC/旁路网关下能显示 IP → 出口
@@ -15,6 +18,7 @@
 
 | 本仓库 | 对应上游 | 内容 |
 |---|---|---|
+| `v2.3.0` | `v2.2.2` | 同步上游 v2.1.3–v2.2.2（DNS 规则编辑、运行分析、内存优化、WAN 用量/出口统计）；保留 D1–D6/D8/D9；暂不启用出口统计（D10），不自动构建可选 usage-core（D11） |
 | `v2.2.1` | `v2.1.2` | 修复 LXC 下概览分组流量：改用 dae native `/api/v1/runtime/outbounds`，不依赖 nf_conntrack |
 | `v2.2.0` | `v2.1.2` | 上游全新概览/面板外观 + DNS/分流/策略组更新；取消 D7 概览布局补丁 |
 | `v2.1.2` | `v2.1.0` | 修正 v2.1.1 前端静态版本兜底 |
@@ -41,7 +45,7 @@ bash <(wget -qO- https://github.com/guochan2019/onekey-daes/releases/latest/down
 也可以从 [Releases](https://github.com/guochan2019/daed-next/releases/latest) 手动下载：
 
 ```bash
-VER=2.2.1
+VER=2.3.0
 curl -fLO "https://github.com/guochan2019/daed-next/releases/download/v${VER}/daed-next_${VER}_amd64.deb"
 curl -fLO "https://github.com/guochan2019/daed-next/releases/download/v${VER}/SHA256SUMS"
 sha256sum -c <(grep "daed-next_${VER}_amd64.deb" SHA256SUMS)
@@ -67,10 +71,10 @@ sudo dpkg -i "daed-next_${VER}_amd64.deb"
 要求 Go 1.27.5，项目零第三方依赖：
 
 ```bash
-make build VERSION=v2.2.1 DEFAULT_REPO=guochan2019/daed-next
-make build-all VERSION=v2.2.1 DEFAULT_REPO=guochan2019/daed-next
+make build VERSION=v2.3.0 DEFAULT_REPO=guochan2019/daed-next
+make build-all VERSION=v2.3.0 DEFAULT_REPO=guochan2019/daed-next
 
-DAED_NEXT_VERSION=2.2.1 sh ./scripts/package_release.sh
+DAED_NEXT_VERSION=2.3.0 sh ./scripts/package_release.sh
 ```
 
 推送严格 `vX.Y.Z` 格式的 tag 会触发 CI：测试 → 交叉编译 → 打包 → 回环探测回归 → 生成 `SHA256SUMS` → 发布 release。

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { dnsFallback, dnsFormError, nextUpstreamTag, removeUpstream } from "../web/js/dns.js";
+import { dnsExpressionError, dnsFallback, dnsFormError, nextUpstreamTag, removeUpstream } from "../web/js/dns.js";
 import { renderDNSDSLFromVisual } from "../web/js/presets.js";
 
 const upstreams = ["up", "up2", "dns_4"].map(tag => ({ tag, url: "udp://192.0.2.1:53" }));
@@ -41,4 +41,13 @@ test("removal migrates rule targets, both fallbacks and exact upstream arguments
   assert.equal(next.responseRules[0].enabled, false);
   assert.deepEqual(next.responseRules[1], before.responseRules[1]);
   assert.throws(() => removeUpstream(dns, 0, "up"), /替代上游/);
+});
+
+test("the rule form checks unquoted actions, parentheses and upstream references", () => {
+  for (const expr of ["", "qname(example", "qname()", "qname('unclosed)", "abc()", "upstream(up) -> reject", "qname(example)\nfallback: up"]) {
+    assert.ok(dnsExpressionError(expr, upstreams), expr);
+  }
+  assert.match(dnsExpressionError("upstream(up, missing)", upstreams), /missing/);
+  assert.equal(dnsExpressionError("upstream('up', up2) && !qname('upstream(missing)')", upstreams), "");
+  assert.equal(dnsExpressionError("qname(regex: 'a#b')", upstreams), "");
 });

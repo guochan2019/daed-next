@@ -23,12 +23,12 @@ import time
 import urllib.parse
 import urllib.request
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB_DIR = os.path.join(ROOT_DIR, "web")
-PANEL_VERSION = "v2.2.1"
+PANEL_VERSION = "v2.3.0"
 
 REGION_REGEX_MAP = {
     "HK": r"HK|Hong\s*Kong|香港|港",
@@ -1151,6 +1151,38 @@ def preview_probe(node: dict) -> dict:
             "latencyMs": 0, "checkedAt": now_iso(), "error": "Python 预览未连接 dae 测速器"}
 
 
+def preview_usage(now: datetime) -> dict:
+    """Generate a local-time example, without reading any network counters."""
+    profile = (54, 39, 24, 17, 13, 16, 31, 52, 67, 98, 85, 72,
+               113, 96, 75, 88, 119, 105, 145, 197, 204, 175, 121, 79)
+    hours = []
+    for hour, weight in enumerate(profile):
+        seconds = min(3600, max(0, (now.hour - hour) * 3600 + now.minute * 60 + now.second))
+        download = weight * (24 << 20) * seconds // 3600
+        hours.append({"known": hour <= now.hour, "upload": download // (4 + hour % 5),
+                      "download": download})
+    upload = sum(row["upload"] for row in hours)
+    download = sum(row["download"] for row in hours)
+    since = (now - timedelta(days=14)).replace(hour=0, minute=17, second=41)
+    outbounds = [
+        {"name": name, "upload": up << 30, "download": down << 30, "failures": failures}
+        for name, up, down, failures in (
+            ("direct", 112, 767, 0), ("proxy", 71, 445, 37),
+            ("gaming", 85, 295, 4), ("streaming", 6, 91, 0))
+    ]
+    return {
+        "ok": True, "mock": True, "source": "示例 WAN", "mode": "preview",
+        "day": {
+            "date": now.date().isoformat(), "hour": now.hour, "minutes": now.hour * 60 + now.minute,
+            "known": True, "partial": False, "upload": upload, "download": download,
+            "hours": hours, "yesterdayAtTime": (upload + download) * 9 // 10,
+            "updatedAt": now.isoformat(timespec="seconds"),
+        },
+        "core": {"since": since.isoformat(timespec="seconds"), "directStatus": "active",
+                 "outbounds": outbounds},
+    }
+
+
 class AppContext:
     def __init__(self, data_dir: str, config_path: str):
         self.lock = threading.Lock()
@@ -1419,6 +1451,11 @@ class DaeStudioHandler(SimpleHTTPRequestHandler):
                 return
             self._send_json(200, {"ok": True, "targets": [],
                                   "warning": "本地预览未连接路由器，无法实测网络连通性。"})
+            return
+        if path == "/api/v1/usage":
+            if not self._check_auth():
+                return
+            self._send_json(200, preview_usage(datetime.now().astimezone()))
             return
         if path == "/api/v1/stats":
             if not self._check_auth():
@@ -1694,6 +1731,10 @@ class DaeStudioHandler(SimpleHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "state": st_copy, "configDae": render_config_dae(st_copy)})
             except Exception as exc:
                 self._send_json(200, {"ok": False, "error": str(exc)})
+            return
+
+        if path in ("/api/v1/routing/trace", "/api/v1/dns/query"):
+            self._send_json(501, {"ok": False, "error": "Python 预览不执行诊断，请使用 Go 版面板"})
             return
 
         if path == "/api/v1/routing/parse-dsl":
